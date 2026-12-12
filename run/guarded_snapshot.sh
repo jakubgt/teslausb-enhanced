@@ -119,7 +119,7 @@ export -f log
 # both locks without waiting or defer until the next periodic attempt.
 if [ "$require_idle" = true ]
 then
-  if ! "$idle_helper"
+  if ! idle_sample=$("$idle_helper" --sample) || [ -z "$idle_sample" ]
   then
     log "Snapshot deferred: camera idle interval not confirmed; USB connection unchanged"
     exit 99
@@ -187,6 +187,14 @@ then
   exit 99
 fi
 export TESLAUSB_GADGET_LOCK_HELD=1
+
+# Idle may have ended while obtaining the locks. Recheck before installing
+# the cleanup trap so a refused operation cannot touch either USB or mounts.
+if [ "$require_idle" = true ] && ! "$idle_helper" --verify "$idle_sample"
+then
+  log "Snapshot deferred: storage activity changed while taking locks; USB connection unchanged"
+  exit 99
+fi
 
 mounted_by_us=false
 restore_gadget=false

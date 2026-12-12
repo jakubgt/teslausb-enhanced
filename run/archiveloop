@@ -444,6 +444,11 @@ function fix_errors_in_images () {
         ;;
     esac
     export TESLAUSB_GADGET_LOCK_HELD=1
+    if [ "${2:-}" = freespace ] && ! /root/bin/waitforidle --verify "${3:-}"
+    then
+      log "Post-archive cleanup deferred: USB activity changed while taking locks"
+      exit 75
+    fi
     if ! configfs_root=$(findmnt -o TARGET -n configfs) ||
        [[ -z "$configfs_root" || "$configfs_root" == *$'\n'* || ! -d "$configfs_root" ]]
     then
@@ -597,7 +602,7 @@ function clean_disconnected_camera () {
 }
 
 function clean_cam_mount {
-  local mode="$1" status=0
+  local mode="$1" status=0 idle_sample=
   if [ "$mode" = freespace ]
   then
     if (( SECONDS < ${next_camera_clean:-0} ))
@@ -606,14 +611,14 @@ function clean_cam_mount {
       return 0
     fi
     # A startup archive can finish while the car is already recording.
-    if ! /root/bin/waitforidle
+    if ! idle_sample=$(/root/bin/waitforidle --sample) || [ -z "$idle_sample" ]
     then
       log "Skipping post-archive cleanup because USB idle time was not confirmed"
       return 0
     fi
     next_camera_clean=$((SECONDS + 300))
   fi
-  fix_errors_in_images if-disconnected "$mode" || status=$?
+  fix_errors_in_images if-disconnected "$mode" "$idle_sample" || status=$?
   case "$status" in
     0) log "done cleaning cam mount" ;;
     75) log "Camera cleanup deferred while storage is busy" ;;

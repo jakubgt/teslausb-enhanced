@@ -6,8 +6,12 @@ repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
 fixture=$(mktemp -d)
 trap 'rm -rf -- "$fixture"' EXIT
 
+# Exported fake commands are invoked indirectly by the production worker.
+# shellcheck disable=SC2317,SC2329
 function log { printf '%s\n' "$*" >> "$LOG_FILE"; }
+# shellcheck disable=SC2317,SC2329
 function sleep { sample=$((sample + 1)); }
+# shellcheck disable=SC2317,SC2329
 function pgrep {
   case "$strategy" in
     error) return 2 ;;
@@ -15,6 +19,7 @@ function pgrep {
     *) printf '1\n' ;;
   esac
 }
+# shellcheck disable=SC2317,SC2329
 function awk {
   case "$strategy" in
     quiet) echo 100 ;;

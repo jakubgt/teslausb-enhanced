@@ -914,7 +914,7 @@ case "$previous_noncomment" in
   *) fail 'the second DATA_DRIVE safety check is not immediately before partitioning' ;;
 esac
 guard_line="$(grep -n '^[[:space:]]*require_blank_external_disk ' "$partition_script" | cut -d: -f1)"
-[ -n "$guard_line" ] && [ "$guard_line" -lt "$wipe_line" ] ||
+[[ -n "$guard_line" && "$guard_line" -lt "$wipe_line" ]] ||
   fail 'partition setup does not verify that the disk is blank'
 [ "$(grep -c '^[[:space:]]*refuse_system_data_drive$' "$partition_script")" -ge 2 ] ||
   fail 'partition script lacks two DATA_DRIVE safety calls'
