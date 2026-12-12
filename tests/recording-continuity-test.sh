@@ -108,6 +108,9 @@ function archive_status_write { :; }
 function archive_timestamp { :; }
 export ARCHIVE_WORK_ROOT="$fixture"
 printf 'verified\n' > "$fixture/verified"
+: > "$fixture/calls"
+if protect_recording_space=true archive_teslacam_clips; then exit 1; fi
+[ "$(<"$fixture/calls")" = inventory ] # No mount or cleanup after failed preflight
 for failure in mount findmnt wrongfs inventory
 do
   : > "$fixture/calls"

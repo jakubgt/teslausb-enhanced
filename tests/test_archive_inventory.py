@@ -253,5 +253,46 @@ class CleanupTests(unittest.TestCase):
         self.assertTrue(self.file.is_symlink())
 
 
+class ArchiveReserveTests(unittest.TestCase):
+    def test_valid_space_and_unknown_or_low_reserve(self):
+        usage = SimpleNamespace(f_bfree=12000000, f_frsize=4096, f_blocks=16000000)
+        with patch.object(os, "statvfs", return_value=usage, create=True):
+            self.assertEqual(inventory.backing_space(),
+                             (12000000 * 4096, 10737418240 + 16000000 * 4096 // 33))
+            self.assertTrue(inventory.can_transfer())
+            for available in (50, -1, 16000001):
+                usage.f_bfree = available
+                self.assertFalse(inventory.can_transfer())
+            usage.f_blocks, usage.f_bfree = 2**62, 12000000
+            self.assertFalse(inventory.can_transfer())
+        with patch.object(os, "statvfs", side_effect=OSError, create=True), \
+                patch.object(inventory.subprocess, "Popen") as launch:
+            self.assertEqual(inventory.guarded_transfer([]), 79)
+            launch.assert_not_called()
+
+    @unittest.skipUnless(os.name == "posix", "Linux process groups")
+    def test_guard_stops_only_its_transfer_on_low_space(self):
+        with patch.object(inventory, "can_transfer", side_effect=[True, True, False]), \
+                patch.object(inventory.subprocess, "Popen") as launch, \
+                patch.object(inventory.os, "killpg") as stop, patch.object(inventory.time, "sleep"):
+            worker = launch.return_value.__enter__.return_value
+            worker.pid = 999
+            worker.wait.side_effect = [inventory.subprocess.TimeoutExpired("transfer", 10),
+                                       inventory.subprocess.TimeoutExpired("transfer", 10), -15]
+            self.assertEqual(inventory.guarded_transfer(["literal path"]), 79)
+            launch.assert_called_once_with(["/root/bin/archive-clips.sh", "literal path"],
+                                           start_new_session=True)
+            self.assertEqual([c.args for c in stop.call_args_list],
+                             [(999, inventory.signal.SIGTERM), (999, inventory.signal.SIGKILL)])
+            self.assertEqual(worker.wait.call_count, 3)
+
+    def test_success_and_backend_errors_pass_through(self):
+        with patch.object(inventory, "can_transfer", return_value=True), \
+                patch.object(inventory.subprocess, "Popen") as launch:
+            for code in (0, 74):
+                launch.return_value.__enter__.return_value.wait.return_value = code
+                self.assertEqual(inventory.guarded_transfer([]), code)
+
+
 if __name__ == "__main__":
     unittest.main()

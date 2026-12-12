@@ -323,4 +323,16 @@ then
   fi
 fi
 
+# The next retry must wait until after the snapshot lock is released.
+(
+  export ARCHIVE_RETRY_ATTEMPTS_PER_RUN=3
+  protected_attempts=0
+  # shellcheck disable=SC2317,SC2329
+  function stop_for_space { protected_attempts=$((protected_attempts + 1)); return 79; }
+  result=0
+  archive_retry_run stop_for_space || result=$?
+  [ "$result" -eq 79 ] || fail 'low reserve was not propagated'
+  [ "$protected_attempts" -eq 1 ] || fail 'low space triggered a retry while holding the lock'
+)
+
 printf 'archive common tests passed\n'

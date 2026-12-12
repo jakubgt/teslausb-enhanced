@@ -8,6 +8,8 @@ The source is fingerprinted before and after hashing and checked again immediate
 
 Cleanup considers only enabled recording categories and aims for 20 GB of free space on the camera drive. Each pass allows about 20 seconds for hash checks. A later cycle can continue the work if more space is needed.
 
+During startup, the car can be recording while a transfer uses a retained snapshot. TeslaUSB checks the backing storage reserve before starting the transfer and every ten seconds during it. A low or unreadable reserve interrupts the transfer, releases the lock for storage cleanup and keeps the files pending for a later sync. Check storage before retrying.
+
 Transfer history is scoped to the configured destination. The first sync after upgrading or changing that destination can re-offer retained recordings, including files previously removed from the archive. Repointing the same remote name or changing server contents behind an unchanged configuration cannot be detected from the destination name alone.
 
 Current progress is written atomically to `/mutable/teslausb/archive-status.json` and exposed by `/api/v1/status`. It reports pending and transferred file/byte counts, timestamps, the latest result, and a short message. The dashboard shows an activity indicator while a transfer is running without confirmed totals. With no archive destination, Sync now is disabled.

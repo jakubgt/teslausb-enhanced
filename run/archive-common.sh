@@ -234,12 +234,22 @@ archive_manifest_create() {
   local source_path
   local manifest_dir
   local tmp
+  local next_check=$((SECONDS + 15))
 
   manifest_dir=$(dirname -- "$manifest") || return
   archive_prepare_real_directory "$manifest_dir" || return
   tmp=$(mktemp "$manifest_dir/.archive-manifest.XXXXXX") || return
   while IFS= read -r relative || [ -n "$relative" ]
   do
+    if [ "${protect_recording_space:-false}" = true ] && (( SECONDS >= next_check ))
+    then
+      if ! /usr/bin/python3 -I /root/bin/archive-inventory.py check-reserve
+      then
+        rm -f -- "$tmp"
+        return 79
+      fi
+      next_check=$((SECONDS + 15))
+    fi
     [ -n "$relative" ] || continue
     if ! archive_valid_relative_path "$relative"
     then
@@ -501,6 +511,9 @@ archive_retry_run() {
       return 0
     else
       status=$?
+      # Low recording reserve needs the snapshot lock now. A retry here
+      # would sleep while still blocking the retention worker.
+      if [ "$status" -eq 79 ]; then return 79; fi
     fi
 
     if [ "$ARCHIVE_RETRY_FAILURES" -lt 30 ]

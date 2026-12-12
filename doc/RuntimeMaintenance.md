@@ -17,7 +17,10 @@ protected, so their retention can prevent the normal reserve from being met.
 Rotation protects the newest valid completed snapshot instead of counting all
 image files equally. Eligible incomplete snapshots are considered first, after
 the same encryption and readability checks; empty or malformed finalization
-markers are retained without replacing the newest nonempty completed snapshot.
+markers are retained without replacing the newest recording snapshot.
+The dashboard and retention worker look for a complete inventory line for
+a nonempty camera video in the first 4 KiB. A metadata-only inventory or one
+without early video evidence is retained but cannot displace confirmed footage.
 A busy snapshot, a failed mount-table/loop-device inspection, or a
 remaining mount prevents deletion. Failed, malformed, or unrepresentable
 filesystem-space metadata also prevents rotation. This avoids preserving a failed snapshot

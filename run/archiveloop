@@ -685,6 +685,12 @@ function transfer_camera_archive () {
   # shellcheck source=run/snapshot_lock.sh
   source /root/bin/snapshot_lock.sh || return 1
   acquire_snapshot_lock || return 1
+  # Only the startup path exports USB while transferring. A disconnected
+  # arrival must still be able to archive when storage is critically low.
+  if [ "${protect_recording_space:-false}" = true ]
+  then
+    archive_inventory check-reserve || return 79
+  fi
   candidate_work_dir=$(mktemp -d "${ARCHIVE_WORK_ROOT:-/tmp}/teslausb-archive-run.XXXXXX") || return 1
   local -r overlayupper="$candidate_work_dir/upper"
   local -r overlaywork="$candidate_work_dir/work"
@@ -748,7 +754,10 @@ function transfer_camera_archive () {
     local pending_files pending_bytes transferred_files transferred_bytes stats
     local status_started status_finished
     status_started=$(archive_timestamp) || return 1
-    if ! archive_manifest_create "$overlaymerged" "$sentrylist" "$pending_manifest"
+    local manifest_status=0
+    archive_manifest_create "$overlaymerged" "$sentrylist" "$pending_manifest" || manifest_status=$?
+    if [ "$manifest_status" -eq 79 ]; then return 79; fi
+    if [ "$manifest_status" -ne 0 ]
     then
       log "Failed to create archive integrity manifest"
       status_finished=$(archive_timestamp)
@@ -811,11 +820,17 @@ function transfer_camera_archive () {
     fi
 
     export ARCHIVE_ERROR_LOG="$archive_error_log"
-    if archive_retry_run /root/bin/archive-clips.sh \
+    local -a transfer_command=(/root/bin/archive-clips.sh)
+    if [ "${protect_recording_space:-false}" = true ]
+    then
+      transfer_command=(archive_inventory transfer)
+    fi
+    if archive_retry_run "${transfer_command[@]}" \
         "$overlaymerged" "${sentrylist}" "${triggerdir}" "${triggerlist}"
     then
       message="Archiving completed successfully. "
     else
+      if [ "$?" -eq 79 ]; then return 79; fi
       message="Error during archiving. "
       archive_success=false
     fi
@@ -878,6 +893,13 @@ function archive_teslacam_clips () {
   log "Checking camera archive inventory..."
   local transfer_status=0
   ( transfer_camera_archive ) || transfer_status=$?
+  if [ "$transfer_status" -eq 79 ]
+  then
+    log "Archive paused to protect recording space; snapshot lock released"
+    archive_status_write error '' "$(archive_timestamp)" 0 0 0 0 \
+      'Archive paused. Check recording space and retry sync.' || log 'Failed to update archive status'
+    return 1
+  fi
   if [ "$transfer_status" -ne 0 ]
   then
     log "Archive not fully verified; skipping camera cleanup"
@@ -998,17 +1020,14 @@ function snapshotloop {
 
 function freespacemanager {
   echo -n freespacemanager > /proc/self/comm
-  # 10G
-  local reserve=10737418240
-  local threepctoftotalspace
-  threepctoftotalspace=$(eval "$(stat --file-system --format="echo \$((%b*%S/33))" /backingfiles/cam_disk.bin)")
-  reserve=$((reserve+threepctoftotalspace))
-
+  local reserve freespace space
   while true
   do
-    local freespace
-    freespace=$(eval "$(stat --file-system --format="echo \$((%f*%S))" /backingfiles/cam_disk.bin)")
-    if [ "$freespace" -lt "$reserve" ]
+    if ! space=$(archive_inventory space) ||
+       ! [[ "$space" =~ ^[0-9]{1,19}\ [0-9]{1,19}$ ]]
+    then
+      log "Could not measure backing storage; skipping rotation"
+    elif read -r freespace reserve <<< "$space" && [ "$freespace" -lt "$reserve" ]
     then
       /root/bin/manage_free_space.sh "$reserve" || sleep 30
     fi
@@ -1146,7 +1165,7 @@ then
 
   /root/bin/awake_start || true
 
-  archive_clips "$camera_archive_allowed"
+  protect_recording_space=true archive_clips "$camera_archive_allowed"
 
   /root/bin/awake_stop || true
 

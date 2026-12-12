@@ -11,7 +11,9 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import signal
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -30,6 +32,50 @@ TARGET_FIELDS = {
 GROUPS = ("SavedClips", "SentryClips", "TeslaTrackMode", "RecentClips")
 RESERVE = 20_000_000_000
 MAX_FILE = 32 * 1024 * 1024
+CAMERA_IMAGE = Path("/backingfiles/cam_disk.bin")
+LOW_RESERVE = 79
+
+
+def backing_space():
+    usage = os.statvfs(CAMERA_IMAGE)
+    count, unit, total = usage.f_bfree, usage.f_frsize, usage.f_blocks
+    if not (0 <= count <= total and total > 0 and unit > 0 and total * unit < 2**63):
+        raise ValueError("invalid backing space")
+    return count * unit, 10737418240 + total * unit // 33
+
+
+def can_transfer():
+    try:
+        free, reserve = backing_space()
+        return free >= reserve
+    except (OSError, ValueError):
+        return False
+
+
+def guarded_transfer(arguments):
+    # A startup transfer may run while the car is writing. Yield the archive
+    # lock to rotation before an upload or verification consumes the reserve.
+    if not can_transfer():
+        return LOW_RESERVE
+    with subprocess.Popen(["/root/bin/archive-clips.sh", *arguments],
+                          start_new_session=True) as child:
+        while True:
+            try:
+                return child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                if can_transfer():
+                    continue
+            # Only this transfer's new process group. Do not reap the leader
+            # until all its descendants have received the stop request.
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(child.pid, sig)
+                except ProcessLookupError:
+                    break
+                if sig == signal.SIGTERM:
+                    time.sleep(2)
+            child.wait()
+            return LOW_RESERVE
 
 
 def checked_name(name):
@@ -265,6 +311,13 @@ def cleanup(root):
 
 
 def main(args):
+    if args == ["space"]:
+        print(*backing_space())
+        return
+    if args == ["check-reserve"]:
+        sys.exit(0 if can_transfer() else LOW_RESERVE)
+    if len(args) == 5 and args[0] == "transfer":
+        sys.exit(guarded_transfer(args[1:]))
     action, directory, *extra = args
     work = Path(directory)
     if action == "prepare":
