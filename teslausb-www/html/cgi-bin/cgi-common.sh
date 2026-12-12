@@ -593,3 +593,34 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]
 then
   cgi_error '404 Not Found' 'Not found.'
 fi
+
+# Only accept the bounded status written by the root archive service. Keep
+# manual sync and the status panel on the same trusted source of configuration.
+cgi_archive_status() {
+  local archive_status_file="$1" archive_uid archive_mode archive_size candidate
+  if [[ -f "$archive_status_file" && ! -L "$archive_status_file" ]]
+  then
+    archive_uid="$(stat --format='%u' -- "$archive_status_file" 2>/dev/null || true)"
+    archive_mode="$(stat --format='%a' -- "$archive_status_file" 2>/dev/null || true)"
+    archive_size="$(stat --format='%s' -- "$archive_status_file" 2>/dev/null || true)"
+    if [[ "$archive_uid" == 0 && "$archive_mode" =~ ^[0-7]{3,4}$ &&
+          "$archive_size" =~ ^[0-9]+$ ]] &&
+       (( (8#$archive_mode & 022) == 0 && archive_size <= 16384 ))
+    then
+      candidate="$(<"$archive_status_file")"
+      if [[ "$candidate" == \{*\} &&
+            "$candidate" == *'"schema_version": 1'* &&
+            "$candidate" == *'"last_result":'* &&
+            "$candidate" == *'"pending_files":'* &&
+            "$candidate" == *'"pending_bytes":'* &&
+            "$candidate" == *'"transferred_files":'* &&
+            "$candidate" == *'"transferred_bytes":'* &&
+            "$candidate" == *'"message":'* ]]
+      then
+        printf '%s\n' "$candidate"
+        return 0
+      fi
+    fi
+  fi
+  return 1
+}

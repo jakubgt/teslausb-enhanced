@@ -30,6 +30,7 @@ EVENT = re.compile(r'(SavedClips|SentryClips)/([0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{
 VIDEO = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}-(front|back|left_repeater|right_repeater|left_pillar|right_pillar)\.mp4\Z')
 IDENT = re.compile(r'[a-f0-9]{64}\Z')
 OBJECT = re.compile(r'[a-f0-9]{32}\Z')
+STAGING = re.compile(r'\.copy-[a-f0-9]{32}\Z')
 EXTRA_FILES = {'event.json', 'thumb.png', 'thumb.jpg', 'thumbnail.jpg'}
 
 
@@ -154,6 +155,16 @@ class Store:
         try:
             fd = os.open('manifest.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.fd)
         except FileNotFoundError:
+            # Only a fresh store (possibly interrupted during its first copy)
+            # can safely start empty. Loss of the index must never authorize
+            # purging a restored copy or suppressing its recovery warning.
+            objects = os.open('objects', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.fd)
+            try:
+                with os.scandir(objects) as entries:
+                    if any(not STAGING.fullmatch(entry.name) for entry in entries):
+                        raise TrashError('Trash index is missing. Preserved files need manual recovery.', 503)
+            finally:
+                os.close(objects)
             return {'schema': 1, 'events': {}}
         with os.fdopen(fd, 'rb') as source:
             info = os.fstat(source.fileno())
@@ -305,8 +316,9 @@ class Store:
             return existing
         snapshot_lock = open_directory(self.snapshot_lock)
         files, object_fd, object_name = [], None, uuid.uuid4().hex
+        staging = '.copy-' + object_name
         objects = os.open('objects', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.fd)
-        committed = False
+        staged = False
         try:
             try:
                 fcntl.flock(snapshot_lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -318,8 +330,9 @@ class Store:
             free, reserve = self.capacity()
             if total + reserve > free:
                 raise TrashError('Not enough free space to preserve this recording for 30 days. Empty existing Trash or download the clip first.', 507)
-            os.mkdir(object_name, 0o700, dir_fd=objects)
-            object_fd = os.open(object_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=objects)
+            os.mkdir(staging, 0o700, dir_fd=objects)
+            staged = True
+            object_fd = os.open(staging, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=objects)
             for name, source_fd, before in files:
                 destination = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                                       0o600, dir_fd=object_fd)
@@ -350,11 +363,12 @@ class Store:
                      'files': [{'name': name, 'bytes': info.st_size,
                                 'camera': VIDEO.fullmatch(name).group(1) if VIDEO.fullmatch(name) else None}
                                for name, _, info in files]}
+            # Only unfinished staging names are disposable. Once renamed, an
+            # uncertain commit requires reconciliation, never automatic purge.
+            os.rename(staging, object_name, src_dir_fd=objects, dst_dir_fd=objects)
+            staged = False
+            os.fsync(objects)
             self.document['events'][key] = entry
-            # Once publication starts, retain the durable object even if rename
-            # or directory fsync reports failure: the manifest may be visible.
-            # Unreferenced copies are safely collected by the next cleanup.
-            committed = True
             self.save()
             return entry
         finally:
@@ -362,15 +376,16 @@ class Store:
                 os.close(fd)
             if object_fd is not None:
                 os.close(object_fd)
-            if not committed:
-                self.document['events'].pop(key, None)
-                self.remove_object(object_name)
-            os.close(objects)
-            os.close(snapshot_lock)
+            try:
+                if staged:
+                    self.remove_object(staging)
+            finally:
+                os.close(objects)
+                os.close(snapshot_lock)
 
     def remove_object(self, name):
         """Unlink only private flat object entries. Never recurse or follow links."""
-        if not OBJECT.fullmatch(name):
+        if not (OBJECT.fullmatch(name) or STAGING.fullmatch(name)):
             raise TrashError('Unsafe owned object identifier.', 503)
         objects = os.open('objects', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.fd)
         folder = None
@@ -440,12 +455,13 @@ class Store:
             entry['state'] = 'deleted'
         if due:
             self.save()
-        # Retry interrupted purges and remove abandoned copy staging (no manifest owns it).
+        # A missing entry is not proof that a final object was abandoned.
+        # Retry only known deletions and incomplete, never-published staging.
         objects = os.open('objects', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.fd)
         try:
-            live = {entry['object'] for entry in entries if entry['state'] != 'deleted'}
+            deleted = {entry['object'] for entry in entries if entry['state'] == 'deleted'}
             for name in os.listdir(objects):
-                if OBJECT.fullmatch(name) and name not in live:
+                if STAGING.fullmatch(name) or name in deleted:
                     self.remove_object(name)
         finally:
             os.close(objects)

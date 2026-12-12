@@ -92,9 +92,13 @@ are sequential one-event operations; report per-event successes and failures.
 - A shared lock on the existing snapshots directory prevents snapshot replacement
   or release during copying. An exclusive nonblocking private lock serializes
   Trash reads/mutations. Busy operations return a retryable conflict.
-- All copied files and their directory are fsynced before an atomic manifest
-  replacement. Publication failures retain durable data if the commit outcome is
-  uncertain. A later cleanup can remove unreferenced staging objects.
+- Copies begin in a `.copy-<32 hex digits>` staging directory. Files and the
+  directory are fsynced before renaming it to its final object name and
+  publishing the manifest. Cleanup can remove interrupted staging copies.
+  It preserves unrecognized final objects, including any whose publication
+  outcome is uncertain. If the manifest disappears while preserved files
+  remain, the service stops and reports a recovery error. Keep all objects and
+  any surviving index files together for manual reconciliation.
 - Permanently deleted state is persisted before unlinking owned files. Cleanup is
   flat and descriptor-relative; it never recursively follows a directory or link.
   A crash retries remaining private object removal without resurrecting aliases.
@@ -149,7 +153,7 @@ are sequential one-event operations; report per-event successes and failures.
    `/root`. Prefer systemd `ExecStart=/usr/bin/python3 -I
    /var/www/html/cgi-bin/recording-trash.py cleanup`, with `User=www-data` (or the
    actual CGI user). The installed timer runs hourly with up to five minutes of
-   randomized delay and `Persistent=true`. The
+   randomized delay and `Persistent=false`. A boot timer handles catch-up. The
    helper does not depend on an open browser. Expiry runs on the first eligible
    timer tick after 30 days; missing verified time defers it.
    The cleanup process emits a compact JSON journal record and exits nonzero on

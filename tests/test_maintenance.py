@@ -57,6 +57,9 @@ class HealthTests(unittest.TestCase):
             lambda value: value["read_only"].update(root="true"),
             lambda value: value["clock"].update(age_seconds=float("nan")),
             lambda value: value["clock"].update(state="invented"),
+            lambda value: value["recording"].update(write_age_seconds=-1),
+            lambda value: value["recording"].update(service="anything"),
+            lambda value: value["recording"].update(snapshot_deferred="yes"),
             lambda value: value["cleanup"].update(last_released_snapshot="/etc/shadow"),
             lambda value: value["recovery"].update(items=[{"name": "../private", "file_count": 1,
                                                        "logical_bytes": 1, "allocated_bytes": 1}]),
@@ -168,6 +171,14 @@ class HealthReaderTests(unittest.TestCase):
         self.snapshot("snap-000003")
         os.utime(first / "snap.bin.toc", (1893456000, 1893456000))
         self.assertEqual(maintenance.completed_snapshots(self.reader)["last_completed"]["name"], "snap-000003")
+
+    def test_empty_inventory_does_not_replace_last_completed_snapshot(self):
+        self.snapshot("snap-000002")
+        directory = self.snapshot("snap-000003")
+        (directory / "snap.bin.toc").write_bytes(b"")
+        result = maintenance.completed_snapshots(self.reader)
+        self.assertEqual(result["completed_count"], 1)
+        self.assertEqual(result["last_completed"]["name"], "snap-000002")
 
     def test_snapshot_symlink_and_writable_metadata_fail_closed(self):
         directory = self.snapshot("snap-000002")

@@ -209,4 +209,58 @@ function archive_is_reachable {
 wait_for_archive_to_be_reachable
 [ "$(cat "$TEST_TMP/delays")" = 1 ] || fail 'other backend polling changed'
 
+# Staged setup must use its own probe and reload Bash arrays in the child.
+stage="$TEST_TMP/candidate"
+mkdir "$stage"
+printf '[fixture]\ntype = local\n' > "$stage/rclone.conf"
+cp "$TEST_TMP/bin/record-arguments" "$stage/archive-is-reachable.sh"
+cat > "$stage/envsetup.sh" <<'EOF'
+RCLONE_DRIVE=fixture
+RCLONE_PATH='archive folder'
+RCLONE_FLAGS=(--header 'X-Test: literal words')
+EOF
+sed -e "s|/root/.config/rclone/rclone.conf|$stage/rclone.conf|g" \
+  -e '/^verify_configuration$/q' "$REPO_ROOT/run/rclone_archive/verify-and-configure-archive.sh" > "$stage/verify.sh"
+bash -eu "$stage/verify.sh"
+mapfile -d '' -t args < "$PROBE_ARGUMENTS"
+if [ "${#args[@]}" -ne 3 ] || [ "${args[0]}" != 'fixture:archive folder' ] ||
+   [ "${args[1]}" != --header ] || [ "${args[2]}" != 'X-Test: literal words' ]
+then
+  fail 'staged verifier used the installed backend or lost configured flags'
+fi
+
+# Exercise the entire production transfer against a real local rclone backend.
+if [ -x /usr/bin/rclone ]
+then
+  (
+    export ARCHIVE_RCLONE_BIN=/usr/bin/rclone ARCHIVE_COMMON_SH="$REPO_ROOT/run/archive-common.sh"
+    export ARCHIVE_WORK_ROOT="$TEST_TMP" LOG_FILE="$TEST_TMP/transfer.log" ARCHIVE_ERROR_LOG="$TEST_TMP/error"
+    source_dir="$TEST_TMP/incoming"
+    destination="$TEST_TMP/destination"
+    mkdir "$source_dir" "$destination"
+    printf 'clip one.mp4\n' > "$TEST_TMP/list"
+    printf 'abcd' > "$source_dir/clip one.mp4"
+    printf 'abce' > "$destination/clip one.mp4"
+    sed -e "s|/root/bin/envsetup.sh|$stage/envsetup.sh|g" \
+      -e "s|/root/.config/rclone/rclone.conf|$stage/rclone.conf|g" \
+      "$REPO_ROOT/run/rclone_archive/archive-clips.sh" > "$stage/transfer.sh"
+    printf 'RCLONE_DRIVE=fixture\nRCLONE_PATH=%q\nRCLONE_FLAGS=(--ignore-existing)\n' "$destination" > "$stage/envsetup.sh"
+    actual=0
+    bash -eu "$stage/transfer.sh" "$source_dir" "$TEST_TMP/list" || actual=$?
+    [ "$actual" -eq 74 ] || { cat "$LOG_FILE"; fail 'same-size different bytes passed verification'; }
+    [ -f "$source_dir/clip one.mp4" ] && [ ! -e "$destination/.teslausb-manifests" ] ||
+      fail 'verification failure removed source or published a manifest'
+    actual=0
+    RCLONE_DRY_RUN=true bash -eu "$stage/transfer.sh" "$source_dir" "$TEST_TMP/list" || actual=$?
+    [ "$actual" -eq 64 ] && [ -f "$source_dir/clip one.mp4" ] || fail 'dry run allowed cleanup'
+    printf 'RCLONE_FLAGS=(--ignore-times)\n' >> "$stage/envsetup.sh"
+    bash -eu "$stage/transfer.sh" "$source_dir" "$TEST_TMP/list" ||
+      { cat "$LOG_FILE"; fail 'valid transfer rejected'; }
+    [ "$(cat "$destination/clip one.mp4")" = abcd ] && [ ! -e "$source_dir/clip one.mp4" ] &&
+      grep -Fq 'clip one.mp4' "$destination"/.teslausb-manifests/*.tsv || fail 'incomplete verified transfer'
+  )
+else
+  printf 'Skipping local backend fixture on this host without /usr/bin/rclone\n'
+fi
+
 printf 'rclone connectivity tests passed\n'

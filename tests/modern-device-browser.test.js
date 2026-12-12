@@ -25,6 +25,7 @@ async function run() {
     const page = await browser.newPage({viewport: {width: 1440, height: 1080}, acceptDownloads: true});
     const errors = [], mutations = [], requests = [];
     let failStatus = false, powerResponse = 'accepted', sharingMode = 'ready', finishSharingRequest = null, startSharingRequest = null, sharingRequests = 0;
+    let driveState = 'yes', archive = {schema_version: 1, last_result: 'running', pending_files: 3, pending_bytes: 3000, transferred_files: 2, transferred_bytes: 2000};
     const sharingText = 'Storage: healthy\nHost: [REDACTED]\n<img src=x onerror="window.sharingInjected=true">\n';
     await page.clock.install();
     page.on('pageerror', error => errors.push(error.message));
@@ -33,7 +34,7 @@ async function run() {
       requests.push({path: pathname, method: request.method()});
       if (pathname === '/api/v1/status') {
         if (failStatus) return route.fulfill({status: 503, body: 'Offline'});
-        return route.fulfill({json: {uptime: '90061', total_space: 100000000000, free_space: 20000000000, cpu_temp: '53000', fan_speed: '1200', camera_drive_state: 'connected', drives_active: 'yes', wifi_ssid: 'Garage', wifi_ip: '192.0.2.42', throttled: '0x10000', archive_status: {schema_version: 1, last_result: 'running', pending_files: 3, pending_bytes: 3000, transferred_files: 2, transferred_bytes: 2000}}});
+        return route.fulfill({json: {uptime: '90061', total_space: 100000000000, free_space: 20000000000, cpu_temp: '53000', fan_speed: '1200', camera_drive_state: driveState === 'yes' ? 'connected' : 'disabled', drives_active: driveState, wifi_ssid: 'Garage', wifi_ip: '192.0.2.42', throttled: '0x10000', archive_status: archive}});
       }
       if (pathname === '/api/v1/maintenance') return route.fulfill({json: {schema_version: 1, ssh: {service_state: 'active', enabled_state: 'enabled'}, health: {schema_version: 1, snapshots: {available: true, scan_complete: true, completed_count: 8, last_completed: {completed_at_utc: '2026-09-08T15:00:00Z'}}, storage: {}, read_only: {root: true, boot: true}}, logs: {diagnostics: {available: true, size_bytes: 24}, archiveloop: {available: true, truncated: true, size_bytes: 10000000}}}});
       if (pathname === '/api/v1/maintenance/logs/diagnostics/shared') {
@@ -82,6 +83,27 @@ async function run() {
     await page.getByRole('tab', {name: 'Archive', exact: true}).click();
     assert.equal(await page.getByText('Transferring 2 of 5 files').count(), 1);
     assert.equal(await page.getByRole('button', {name: 'Sync now'}).isDisabled(), true);
+    archive = {schema_version: 1, configured: true, last_result: 'running', pending_files: 0, transferred_files: 0};
+    await page.evaluate(() => window.active.refresh());
+    await page.getByText('Preparing archive transfer…').waitFor();
+    assert.equal(await page.getByRole('progressbar').getAttribute('value'), null);
+    archive = {schema_version: 1, configured: false, last_result: 'idle'};
+    driveState = 'no';
+    await page.evaluate(() => window.active.refresh());
+    await page.getByText('No archive destination configured').waitFor();
+    assert.equal(await page.getByRole('progressbar').count(), 0);
+    assert.equal(await page.getByRole('button', {name: 'Sync now'}).isDisabled(), true);
+    await page.getByRole('tab', {name: 'Tools', exact: true}).click();
+    for (const [intent, actual] of [['Connect', 'yes'], ['Disconnect', 'no']]) {
+      // The service changed the gadget after the button was drawn.
+      driveState = actual;
+      page.once('dialog', dialog => dialog.accept());
+      await page.getByRole('button', {name: intent + ' USB drives', exact: true}).click();
+      await page.waitForFunction(() => !document.querySelector('[data-action="toggle"]').disabled);
+      assert.deepEqual(mutations.at(-1), {path: '/api/v1/actions/drives/' + intent.toLowerCase(), method: 'POST', csrf: '1'});
+    }
+    mutations.length = 0;
+    console.log('Unconfigured archives, indeterminate progress and explicit USB intents passed.');
     await page.getByRole('tab', {name: 'Diagnostics & logs'}).click();
     await page.getByText(/Complete saved file captured/).waitFor();
     await page.getByRole('searchbox').fill('ERROR');

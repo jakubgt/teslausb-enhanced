@@ -129,29 +129,10 @@ fi
 
 archive_status_file="${ARCHIVE_STATUS_FILE:-/mutable/teslausb/archive-status.json}"
 archive_status_json='{"schema_version":1,"last_result":"unavailable","last_started":"","last_finished":"","pending_files":0,"pending_bytes":0,"transferred_files":0,"transferred_bytes":0,"message":"Archive status is not available yet.","available":false}'
-if [[ -f "$archive_status_file" && ! -L "$archive_status_file" ]]
+if candidate=$(cgi_archive_status "$archive_status_file")
 then
-  archive_uid="$(stat --format='%u' -- "$archive_status_file" 2>/dev/null || true)"
-  archive_mode="$(stat --format='%a' -- "$archive_status_file" 2>/dev/null || true)"
-  archive_size="$(stat --format='%s' -- "$archive_status_file" 2>/dev/null || true)"
-  if [[ "$archive_uid" == 0 && "$archive_mode" =~ ^[0-7]{3,4}$ &&
-        "$archive_size" =~ ^[0-9]+$ ]] &&
-     (( (8#$archive_mode & 022) == 0 && archive_size <= 16384 ))
-  then
-    candidate="$(<"$archive_status_file")"
-    if [[ "$candidate" == \{*\} &&
-          "$candidate" == *'"schema_version": 1'* &&
-          "$candidate" == *'"last_result":'* &&
-          "$candidate" == *'"pending_files":'* &&
-          "$candidate" == *'"pending_bytes":'* &&
-          "$candidate" == *'"transferred_files":'* &&
-          "$candidate" == *'"transferred_bytes":'* &&
-          "$candidate" == *'"message":'* ]]
-    then
-      archive_status_json="${candidate%\}}"
-      archive_status_json+=', "available": true}'
-    fi
-  fi
+  archive_status_json="${candidate%\}}"
+  archive_status_json+=', "available": true}'
 fi
 
 encrypted_status_file="${ENCRYPTED_CLIPS_STATUS_FILE:-/mutable/teslausb/encrypted-clips-status.json}"

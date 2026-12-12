@@ -119,6 +119,10 @@ assert.equal(archiveView.state, "running");
 assert.equal(archiveView.progressMax, 500);
 assert.equal(archiveView.progressValue, 200);
 assert.match(archiveView.summary, /2 of 5 files/);
+const preparingArchive = context.archiveStatusView({archive_status: {schema_version: 1, last_result: "running", pending_files: 0, transferred_files: 0}});
+assert.equal(preparingArchive.indeterminate, true);
+assert.match(preparingArchive.summary, /Preparing/);
+assert.equal(context.archiveStatusView({archive_status:{schema_version:1, configured:false}}).state, "unconfigured");
 assert.equal(
   context.archiveStatusView({archive_status: {available: false}}).state,
   "unavailable");

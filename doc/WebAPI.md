@@ -38,9 +38,12 @@ curl -X POST \
 | `GET` | `/api/v1/videos` | Legacy complete list, or day-scoped linked recordings with `day=latest` / `day=YYYY-MM-DD` |
 | `GET` | `/api/v1/speed-test?SECONDS` | Stream bounded test data; `SECONDS` is 1–30 (the bundled UI requests 15) |
 | `GET` | `/api/v1/ble/status` | Read BLE pairing state |
-| `POST` | `/api/v1/actions/sync` | Trigger archive synchronization |
+| `POST` | `/api/v1/actions/sync` | Request archive synchronization. Returns HTTP 409 if the service reports no configured destination. |
 | `POST` | `/api/v1/actions/reboot` | Queue a Raspberry Pi restart |
-| `POST` | `/api/v1/actions/drives/toggle` | Enable or disable the USB gadget |
+| `POST` | `/api/v1/actions/shutdown` | Queue a shutdown. Power must be cycled to start the Pi again. |
+| `POST` | `/api/v1/actions/drives/connect` | Enable and verify the local USB export |
+| `POST` | `/api/v1/actions/drives/disconnect` | Disable the local USB export |
+| `POST` | `/api/v1/actions/drives/toggle` | Legacy toggle for older clients |
 | `POST` | `/api/v1/actions/drives/repair` | Manually rebuild and verify the USB gadget (60-second rate limit) |
 | `POST` | `/api/v1/actions/diagnostics` | Regenerate the diagnostic report |
 | `POST` | `/api/v1/actions/ble/pair` | Start BLE key pairing |
@@ -74,6 +77,23 @@ configured camera LUN, and the kernel's host-configured state. `usb_state` is th
 raw controller state, or `unknown` when unreadable. These fields do not assert
 that Tesla is writing recordings. The legacy `drives_active` yes/no field is
 retained for enable/disable compatibility and only indicates gadget preparation.
+
+Use `drives/connect` and `drives/disconnect` without query parameters. A repeat
+request for the same state cannot reverse a change made by another client.
+The device checks the local state under the USB operation lock. If the lock
+stays busy, refresh status before retrying. Pause Dashcam before disconnecting.
+The vehicle may still take time to recognize the drive after a successful connect.
+
+The status field `archive_status.configured` indicates whether a destination is
+configured. Older releases can omit the field. When a transfer has started
+but the totals are still zero, show indeterminate progress until counts arrive.
+
+The maintenance response includes `health.recording` with `service`, `available`,
+`state`, `last_write_utc`, `write_age_seconds`, and `snapshot_deferred`.
+The service can be active, stopped, failed, or unknown. Report write activity
+only when a current sample is available. A recent write does not establish
+that a recording is complete or playable. A deferred snapshot can delay new
+clips in the library.
 
 Maintenance reads never change SSH configuration or account credentials, and
 require the same host and authentication boundary as the rest of the dashboard.

@@ -33,6 +33,8 @@ archive_manifest_create "$source_root" "$TEST_TMP/files.txt" "$manifest"
 read -r files bytes < <(archive_manifest_stats "$manifest")
 [ "$files" -eq 2 ] || fail "manifest file count is $files"
 [ "$bytes" -eq 11 ] || fail "manifest byte count is $bytes"
+printf 'hash\t3000000000\tfirst\nhash\t3000000001\tsecond\n' > "$TEST_TMP/large.tsv"
+[ "$(archive_manifest_stats "$TEST_TMP/large.tsv")" = "2 6000000001" ] || fail 'large archive byte count truncated'
 manifest_name=$(archive_manifest_name "$manifest" 1)
 [[ "$manifest_name" =~ ^archive-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{64}-1\.tsv$ ]] \
   || fail "manifest name is not content-addressed: $manifest_name"
@@ -117,7 +119,9 @@ then
 fi
 
 message=$'quote " slash \\ and\nnewline'
-archive_status_write success '2026-08-02T00:00:00Z' '2026-08-02T00:00:01Z' \
+ARCHIVE_SYSTEM=none archive_status_write idle '' '' 0 0 0 0 'Service started'
+grep -Fq '"configured": false' "$ARCHIVE_STATUS_FILE" || fail 'no archive must disable sync'
+ARCHIVE_SYSTEM=rclone archive_status_write success '2026-08-02T00:00:00Z' '2026-08-02T00:00:01Z' \
   3 400 2 300 "$message"
 python3 - "$ARCHIVE_STATUS_FILE" "$message" <<'PY'
 import json
@@ -127,6 +131,7 @@ import sys
 status = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 assert set(status) == {
     "schema_version",
+    "configured",
     "last_result",
     "last_started",
     "last_finished",
@@ -138,6 +143,7 @@ assert set(status) == {
     "message",
 }
 assert status["schema_version"] == 1
+assert status["configured"] is True
 assert status["last_result"] == "success"
 assert status["last_successful_at"] == "2026-08-02T00:00:01Z"
 assert status["pending_files"] == 3

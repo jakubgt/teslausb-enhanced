@@ -38,6 +38,9 @@ readonly gadget_root="$configfs_root/usb_gadget/teslausb"
 if [ ! -d "$gadget_root" ]
 then
   echo "already released"
+  # Web requests specify a desired state. Preserve exit 2 for existing
+  # internal callers that distinguish a no-op from a fresh disconnect.
+  if [[ "${1:-}" == --verify-web ]]; then exit 0; fi
   exit 2
 fi
 
@@ -51,5 +54,6 @@ rmdir "$gadget_root"/functions/mass_storage.0 || true
 rmdir "$gadget_root"/configs/* || true
 rmdir "$gadget_root"/strings/* || true
 rmdir "$gadget_root"
+if [[ "${1:-}" == --verify-web && -e "$gadget_root" ]]; then exit 69; fi
 
 modprobe -r usb_f_mass_storage g_ether usb_f_ecm usb_f_rndis libcomposite || true

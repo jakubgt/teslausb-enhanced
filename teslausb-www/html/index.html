@@ -1942,6 +1942,7 @@ function clearMessageAfter(element, message, delay) {
 
 async function syncfunc(button) {
   button = button || document.getElementById('syncbutton');
+  if (button.disabled) return;
   var msg=document.getElementById('synctext');
   button.disabled=true;
   button.setAttribute("aria-busy", "true");
@@ -1954,7 +1955,7 @@ async function syncfunc(button) {
   } catch (error) {
     msg.textContent="Could not trigger sync: " + error.message;
   } finally {
-    button.disabled=false;
+    button.disabled=!!button.archiveBlocked;
     button.removeAttribute("aria-busy");
   }
 }
@@ -2379,12 +2380,16 @@ async function toggledrivesfunc(button) {
   var msg=document.getElementById('drivestext');
   var originalText=button.textContent;
   var originalState=button.drives_active;
+  if (originalState !== "yes" && originalState !== "no") {
+    msg.textContent="Check USB status before changing the drive connection.";
+    return;
+  }
   button.disabled=true;
   button.textContent="Updating drives...";
   button.setAttribute("aria-busy", "true");
   msg.textContent="";
   try {
-    await callcgi('/api/v1/actions/drives/toggle');
+    await callcgi(originalState === "yes" ? '/api/v1/actions/drives/disconnect' : '/api/v1/actions/drives/connect');
     if (originalState == "yes") {
       button.drives_active="no";
       button.textContent="Enable USB drives";
@@ -2470,7 +2475,7 @@ function archiveStatusFromSystemStatus(systemStatus) {
   }
   var flatNames = [
     "schema_version", "last_result", "last_started", "last_finished",
-    "pending_files", "pending_bytes", "transferred_files", "transferred_bytes", "message"
+    "pending_files", "pending_bytes", "transferred_files", "transferred_bytes", "message", "configured"
   ];
   var hasFlatStatus = flatNames.some(function(name) {
     return Object.prototype.hasOwnProperty.call(systemStatus, "archive_" + name);
@@ -2484,6 +2489,9 @@ function archiveStatusFromSystemStatus(systemStatus) {
 function archiveStatusView(systemStatus) {
   var status = archiveStatusFromSystemStatus(systemStatus);
   if (!status) return {visible:false};
+  if (status.configured === false) {
+    return {visible:true, state:"unconfigured", summary:"No archive destination configured", message:"Configure an archive destination before syncing.", showProgress:false};
+  }
   if (status.available === false) {
     return {visible:true, state:"unavailable", summary:"Archive status is not available", message:"", showProgress:false};
   }
@@ -2500,7 +2508,7 @@ function archiveStatusView(systemStatus) {
   var state = String(status.last_result || "idle").toLowerCase();
   var summary;
   if (state == "running") {
-    summary = "Archive: in progress — " + transferredFiles + " of " + totalFiles + " files";
+    summary = totalFiles ? "Archive: in progress — " + transferredFiles + " of " + totalFiles + " files" : "Preparing archive transfer…";
   } else if (state == "success") {
     summary = "Archive: last run succeeded — " + transferredFiles + " files, " + spaceString(transferredBytes);
   } else if (state == "error") {
@@ -2520,7 +2528,8 @@ function archiveStatusView(systemStatus) {
     state:state,
     summary:summary,
     message:String(status.message || ""),
-    showProgress:state == "running" && progressMax > 0,
+    showProgress:state == "running",
+    indeterminate:state == "running" && !progressMax,
     progressMax:progressMax || 1,
     progressValue:progressValue
   };
@@ -2543,6 +2552,11 @@ function encryptedClipStatusView(systemStatus) {
 
 function renderArchiveStatus(systemStatus) {
   var view = archiveStatusView(systemStatus);
+  var sync = document.getElementById("syncbutton");
+  if (sync) {
+    sync.archiveBlocked = view.state === "unconfigured" || view.state === "running";
+    if (!sync.hasAttribute("aria-busy")) sync.disabled = sync.archiveBlocked;
+  }
   var container = document.querySelector(".status_archive");
   if (!container) return;
   container.hidden = !view.visible;
@@ -2553,7 +2567,8 @@ function renderArchiveStatus(systemStatus) {
   var progress = container.querySelector(".status_archive_progress");
   progress.hidden = !view.showProgress;
   progress.max = view.progressMax || 1;
-  progress.value = view.progressValue || 0;
+  if (view.indeterminate) progress.removeAttribute("value");
+  else progress.value = view.progressValue || 0;
 }
 
 function renderEncryptedClipStatus(systemStatus) {

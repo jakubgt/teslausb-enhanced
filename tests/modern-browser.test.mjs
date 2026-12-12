@@ -43,6 +43,7 @@ async function run() {
     assert.equal(await page.locator('#recording-day').inputValue(),'latest');
     assert.match(await page.locator('#recording-day option:checked').textContent(),new RegExp(NEWEST_DAY));
     assert.equal(await page.locator('#clip-grid .clip-card').count(),4);
+    await page.locator('#recording-health').filter({hasText:'Recent writes'}).waitFor();
     assert.equal(await page.locator('#clip-grid').textContent().then(text=>text.includes('2026-09-06')),false);
     await page.getByText(/Local test fixtures/).waitFor();
     assert.equal(await page.locator('[data-quality]').textContent(),'Original quality','Original playback is the default');
@@ -124,9 +125,26 @@ async function run() {
     await page.getByRole('combobox',{name:'Storage area'}).selectOption({label:'LightShow'});await page.getByRole('option',{name:'lightshow.fseq',exact:true}).waitFor();await screenshot('files-desktop-dark');await noOverflow('Desktop Files');
     console.log('PASS: device logs, actions, speed cancellation, and configured files');
 
-    await nav('Recordings');await waitMedia(6);await page.locator('#player [data-trash]').click();await page.locator('#move-confirm').click();await page.getByText(/1 recordings moved to Trash/).waitFor();assert.equal(fixture.state.trash.size,1);assert.equal(await page.locator('#clip-grid .clip-card').count(),3);
+    await nav('Recordings');await waitMedia(6);await page.locator('#player [data-trash]').click();
+    fixture.state.failTrash=true;
+    await page.locator('#move-confirm').click();await page.getByText(/1 recordings moved to Trash/).waitFor();
+    await page.locator('#library-state').filter({hasText:'Trash status is unavailable'}).waitFor();
+    assert.equal(fixture.state.trash.size,1);
+    assert.equal(await page.locator('#clip-grid .clip-card').count(),0,'Unknown visibility must not restore the previous recording list');
+    assert.equal(await page.locator('#player video[src]').count(),0,'A failed post-move refresh must never resume the original');
+    await hideDocument();await showDocument();await nav('Device');await nav('Recordings');
+    assert.equal(await page.locator('#player video[src]').count(),0);
+    fixture.state.failTrash=false;await page.locator('#refresh-recordings').click();
+    await page.locator('#library-state').filter({hasText:'3 recordings available'}).waitFor();
+    assert.equal(await page.locator('#clip-grid .clip-card').count(),3);
     await page.getByRole('button',{name:'Undo',exact:true}).click();await page.getByText('Recordings restored.',{exact:true}).waitFor();assert.equal(await page.locator('#clip-grid .clip-card').count(),4,'Undo restores the moved recording using status.items');assert.equal([...fixture.state.trash.values()][0].state,'restored');
-    await page.locator(`#clip-grid [data-open="${FIRST_EVENT}"]`).first().click();await page.locator('#player [data-trash]').click();await page.locator('#move-confirm').click();await page.getByText(/1 recordings moved to Trash/).waitFor();assert.equal(await page.locator('#clip-grid .clip-card').count(),3);
+    await page.locator(`#clip-grid [data-open="${FIRST_EVENT}"]`).first().click();await page.locator('#player [data-trash]').click();
+    fixture.state.failVideos=true;await page.locator('#move-confirm').click();await page.getByText(/1 recordings moved to Trash/).waitFor();
+    await page.locator('#library-state').filter({hasText:'Showing the previous list'}).waitFor();
+    assert.equal(await page.locator('#clip-grid .clip-card').count(),3);
+    assert.equal(await page.locator(`#clip-grid [data-open="${FIRST_EVENT}"]`).count(),0,'Apply verified Trash visibility even when listing videos failed');
+    assert.equal(await page.locator('#player video[src]').count(),0);
+    fixture.state.failVideos=false;
     await nav('Trash');await page.locator('.trash-item').waitFor();assert.match(await page.locator('.trash-item').textContent(),/2026-09-08/);await page.getByRole('button',{name:'View clip',exact:true}).click();await page.locator('.trash-preview video').waitFor();await page.waitForFunction(()=>document.querySelector('.trash-preview video')?.readyState>=2);await screenshot('trash-desktop-dark');
     await hideDocument();assert.equal(await page.locator('.trash-preview video[src]').count(),0,'Hidden browser tabs release Trash preview');await showDocument();await page.getByRole('button',{name:'View clip',exact:true}).click();await page.locator('.trash-preview video[src]').waitFor();await nav('Device');assert.equal(await page.locator('.trash-preview video[src]').count(),0,'Leaving Trash releases preview');await nav('Trash');await page.getByRole('button',{name:'View clip',exact:true}).click();await page.waitForFunction(()=>document.querySelector('.trash-preview video')?.readyState>=2);
     await page.getByRole('button',{name:'Restore',exact:true}).click();await page.getByText(/restored to the library/).first().waitFor();assert.equal([...fixture.state.trash.values()][0].state,'restored');await nav('Recordings');await page.locator('#clip-grid .clip-card').filter({hasText:'Restored'}).waitFor();assert.equal(await page.locator('#clip-grid .clip-card').count(),4);

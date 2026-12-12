@@ -158,6 +158,11 @@ archive_status_write() {
   local successful_json
   local last_successful_at
   local message_json
+  local configured=true
+  if [ "${ARCHIVE_SYSTEM:-none}" = none ]
+  then
+    configured=false
+  fi
 
   archive_is_unsigned_integer "$pending_files" || return 2
   archive_is_unsigned_integer "$pending_bytes" || return 2
@@ -183,6 +188,7 @@ archive_status_write() {
   if ! printf '%s\n' \
     '{' \
     '  "schema_version": 1,' \
+    "  \"configured\": $configured," \
     "  \"last_result\": $result_json," \
     "  \"last_started\": $started_json," \
     "  \"last_finished\": $finished_json," \
@@ -266,7 +272,8 @@ archive_manifest_create() {
 archive_manifest_stats() {
   local manifest="$1"
 
-  awk -F '\t' '{ files += 1; bytes += $2 } END { printf "%d %d\n", files, bytes }' "$manifest"
+  # mawk's %d can saturate at 2 GiB on multi-camera batches.
+  awk -F '\t' '{ files += 1; bytes += $2 } END { printf "%d %.0f\n", files, bytes }' "$manifest"
 }
 
 archive_manifest_name() {
