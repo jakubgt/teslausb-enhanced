@@ -95,29 +95,6 @@ function error_strobe() {
   done
 }
 
-function get_script () {
-  local local_path="$1"
-  local name="$2"
-  local remote_path="${3:-}"
-
-  IFS=". " read -r start_time _ < /proc/uptime
-
-  while ! curl --fail --silent --show-error --connect-timeout 15 --max-time 120 \
-    -o "$local_path/$name" https://raw.githubusercontent.com/"$REPO"/teslausb/"$BRANCH"/"$remote_path"/"$name"
-  do
-    setup_progress "get_script failed, retrying"
-    sntp -S time.google.com || ntpdig -S time.google.com || true
-    sleep 3
-    IFS=". " read -r now _ < /proc/uptime
-    if [ $((now - start_time)) -gt 60 ]
-    then
-      setup_progress "failed to get script after 60 seconds, exiting"
-      return 1
-    fi
-  done
-  chmod +x "$local_path/$name"
-}
-
 function nm_connect_wifi () {
   IFS=". " read -r start_time _ < /proc/uptime
 
@@ -459,39 +436,27 @@ then
     mkdir "/root/bin"
   fi
 
-  # Images built from this source include an exact, read-only setup snapshot.
-  # Prefer it over a network download so private forks need no embedded token
-  # and first boot cannot drift to a newer upstream commit.
-  if [ -f /usr/local/share/teslausb-source/setup/pi/setup-teslausb ]
+  # Never substitute a network branch when the image bundle is missing.
+  export SOURCE_DIR=/usr/local/share/teslausb-source
+  if [ ! -f "$SOURCE_DIR/setup/pi/setup-teslausb" ]
   then
-    export SOURCE_DIR=/usr/local/share/teslausb-source
+    setup_progress "STOP: the bundled Enhanced setup is missing. Check the image and its checksum."
+    error_strobe &
+    exit 1
   fi
 
   if [ ! -e "/root/bin/setup-teslausb" ]
   then
-    REPO=${REPO:-marcone}
+    REPO=${REPO:-jakubgt}
     BRANCH=${BRANCH:-main-dev}
     if ! validate_source_coordinates
     then
       error_strobe &
       exit 1
     fi
-    if [ -n "${SOURCE_DIR:-}" ]
-    then
-      setup_progress "Installing the bundled setup file."
-      install -o root -g root -m 0755 \
-        "$SOURCE_DIR/setup/pi/setup-teslausb" /root/bin/setup-teslausb
-    else
-      # Script doesn't exist and this is an older unbundled image: download it.
-      setup_progress "Grabbing main setup file."
-    fi
-    if [ ! -e /root/bin/setup-teslausb ] && \
-       ! get_script /root/bin setup-teslausb setup/pi
-    then
-      setup_progress "Failed to retrieve setup script. Check network settings."
-      error_strobe &
-      exit 0
-    fi
+    setup_progress "Installing the bundled setup file."
+    install -o root -g root -m 0755 \
+      "$SOURCE_DIR/setup/pi/setup-teslausb" /root/bin/setup-teslausb
   fi
 
   setup_progress "Starting setup."

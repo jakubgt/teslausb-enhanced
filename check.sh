@@ -120,6 +120,7 @@ shellcheck --exclude=SC1091 \
            ./tests/gadget-status-test.sh \
            ./tests/enable-gadget-safety-test.sh \
            ./tests/snapshot-concurrency-test.sh \
+           ./tests/recording-continuity-test.sh \
            ./tests/snapshot-retention-test.sh \
            ./tests/make-snapshot-failure-test.sh \
            ./tests/mount-helpers-test.sh \

@@ -30,15 +30,17 @@ These are recorded frames, not a live camera feed. The screenshot preserves the
 original capture; version 2.0 uses original quality without the older quality
 selector shown here.*
 
-Version **2.1.0** adds safer low-space snapshot retention, bounded checks of the
-configured rclone destination, and an editable **Prepare for sharing** preview
-for diagnostic downloads. See the [changelog](CHANGELOG.md) for the release scope.
+Version **2.1.1** defers periodic snapshots when USB writes continue and
+shows recent write activity on the dashboard. It also protects restored clips,
+verifies archive contents before cleanup and adds stronger
+[upgrade safeguards](doc/TransactionalUpgrades.md).
+See the [changelog](CHANGELOG.md) for details.
 
 ## Current release
 
 | Item | Status |
 | --- | --- |
-| Source version | **2.1.0** |
+| Source version | **2.1.1** |
 | Image release | [**v2.1.0 — official release**](https://github.com/jakubgt/teslausb-enhanced/releases/tag/v2.1.0) |
 | Primary hardware | Raspberry Pi Zero 2 W |
 | Operating system | 64-bit Raspberry Pi OS Lite, Debian Trixie, arm64 |

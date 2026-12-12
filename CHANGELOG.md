@@ -6,6 +6,23 @@ upstream TeslaUSB history and MIT license.
 
 ## [Unreleased]
 
+## [2.1.1] - 2026-12-12
+
+- Defer periodic snapshots when writes continue or activity cannot be read.
+  Keep snapshots if comparison fails. Count only nonempty completion records.
+- Show recent USB writes, snapshot delays and recorder status. Send explicit
+  Connect and Disconnect requests and disable sync without a destination.
+- Preserve private copies when the Trash index is lost and hide moved clips
+  immediately, even when a refresh fails.
+- Preserve repair fragments in a bounded private store with explicit export
+  and discard. Protect recording space and skip encrypted footage.
+- Require reliable inventory, space measurements and matching SHA-256 records
+  before archive cleanup. Check the staged rclone destination during setup,
+  read back files and manifests, and report large transfers accurately.
+- Block unattended recreation of existing drives. Require verified Enhanced
+  source for managed upgrades and retain recovery state on rollback errors.
+- Update the pinned arm64 image builder, checkout action and Chromium tests.
+
 ## [2.1.0] - 2026-11-14
 
 - Preserve the newest completed snapshot during low-space rotation, prefer

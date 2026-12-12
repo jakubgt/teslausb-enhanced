@@ -5,15 +5,65 @@ OS Trixie image. A Raspberry Pi Zero 2 W is supported when it is running the
 arm64 image; its 512 MB of RAM is sufficient because candidates are staged on
 the mutable data filesystem rather than held as a second in-memory runtime.
 
-The release image performs its first setup from the exact source bundle
-embedded in the filesystem, so it does not need a GitHub token. Do not put a
-personal access token in `teslausb_setup.json`, and do not point `REPO` at a
-private owner expecting anonymous runtime downloads to work. Until a signed
-release-asset updater is implemented, use a newly published image (plus a
-private configuration backup) for distribution image releases of this fork.
-Public release assets do not require GitHub authentication; private mirrors do.
-The existing network upgrade command defaults to the public upstream source and
-is suitable only when those explicitly selected sources are intended.
+The Enhanced image uses its bundled setup files at first boot. If they are
+missing, setup stops. The application installer no longer fetches a moving
+branch from GitHub. Legacy `REPO` and `BRANCH` settings do not select an
+update. Keep personal access tokens out of the configuration.
+
+## Updating from a verified source archive
+
+**Check which installer is on the Pi first.** This procedure requires the
+Enhanced installer that supports a local archive and a SHA-256, introduced
+after v2.1.0. Older versions can ignore the arguments and fetch upstream
+code. On an older card, retain the working card and set up a fresh verified
+Enhanced image on a spare card instead.
+
+1. Back up configuration, keys and recordings. Disconnect the car's USB data
+   cable and use stable power during maintenance. This procedure stops the
+   recorder and reboots after successful activation.
+2. Choose the exact [Enhanced release](https://github.com/jakubgt/teslausb-enhanced/releases)
+   you intend to run. Transfer the **source** tar.gz archive for the chosen
+   commit to the Pi. Obtain the expected SHA-256 for those exact bytes from a
+   trusted release record or a separate verified build. The image checksum
+   covers the compressed disk image only.
+3. From a root shell on a supported installation, provide the absolute path
+   and the 64-character expected SHA-256, replacing both example values.
+
+   ```sh
+   /root/bin/setup-teslausb upgrade /tmp/enhanced-source.tar.gz EXPECTED_SOURCE_SHA256
+   ```
+
+If you maintain your own build, use a trusted checkout and independently
+verify the full source commit before creating the archive on your workstation.
+Keep its digest separately for the comparison on the Pi.
+
+```sh
+git archive --format=tar.gz --prefix=teslausb-enhanced-release/ \
+  --output=enhanced-source.tar.gz FULL_VERIFIED_COMMIT
+sha256sum enhanced-source.tar.gz
+```
+
+The installer checks the SHA-256 before unpacking, requires one
+`teslausb-enhanced-…` directory, rejects link and device entries, and stages
+only the setup and runtime source. It accepts archives up to 32 MiB with up
+to 64 MiB of unpacked files. If the trusted checksum is unavailable or the
+archive changes, stop and obtain a new trusted copy. A digest calculated
+from an untrusted download alone does not establish who produced it. This
+procedure does not implement publisher signatures.
+
+## Protecting existing drives
+
+Keep drive sizes unchanged for application upgrades. Unattended setup and
+managed updates refuse to delete or recreate existing drive images. Even
+adding a music drive may reduce the requested camera size if space is tight.
+Interactive setup requires typing `ERASE` for each drive it would replace or
+remove. This permanently discards that drive's contents. Restore the
+previous settings if you need to keep the files.
+
+An external `DATA_DRIVE` must have the expected TeslaUSB partitions or be a
+blank, unused disk on initial setup. Automatic conversion of an existing
+ext4 recording partition to XFS has been removed. Migrate to a fresh card
+after backing up your recordings.
 
 ## Moving from Bookworm
 
@@ -50,7 +100,7 @@ The first transactional upgrade captures the corresponding live files in a
 content-addressed bootstrap release. Stable `/root/bin` links then resolve
 through one `current` link. Activation is one atomic link replacement, followed
 by runtime syntax checks and required service restart/health checks. The
-required service must remain active for seven seconds (longer than its
+required service must be enabled and remain active for seven seconds (longer than its
 five-second automatic-restart delay) without increasing systemd's restart
 counter, so a briefly active crash loop cannot be promoted. Only a healthy
 candidate becomes `last-known-good`; otherwise `current` is restored to the
@@ -63,6 +113,10 @@ on the next boot after an uncatchable process kill or power loss. The journal is
 removed only after health succeeds and the new `last-known-good` pointer is
 durable. `status` reports whether a pending activation exists, and root can run
 `teslausb-upgrade recover` explicitly if diagnosing an interrupted activation.
+If the manager cannot restore the active link and verify all live entrypoints,
+it retains the journal for another recovery attempt. Check storage health and
+available space before retrying. Recovery that needs to recreate entrypoints
+under `/root/bin` requires a writable root filesystem during maintenance.
 
 Upgrade preparation also fails closed: the required TeslaUSB service must stop,
 an installed optional service must stop, the USB gadget must be detached, and

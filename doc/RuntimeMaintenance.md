@@ -1,9 +1,8 @@
 # Runtime maintenance and verification
 
-The runtime corrections dated 2026-09-04 and 2026-09-07 extend the unpublished rc.5 source
-candidate. A GitHub source change is not automatically installed on a Pi, and
-the published rc.4 image does not contain these fixes. Do not reflash a working
-card just to apply a runtime repair: reflashing erases its recordings.
+Publishing a release does not update an installed Pi. Back up configuration,
+keys and footage before changes. Flashing an image erases the selected card.
+See [managed upgrades](TransactionalUpgrades.md) for existing installations.
 
 ## Recording and storage cleanup
 
@@ -32,13 +31,41 @@ normal recording. Retained recovery backups are not automatically deleted;
 their allocated-block totals include potentially shared reflink extents and
 must never be described as safely reclaimable space.
 
-A periodic snapshot now tries the storage lock before touching USB. If cleanup
-is busy, the snapshot is deferred and the periodic worker retries after 60 seconds. Once a
+A periodic snapshot waits for quiet USB activity and checks again under the
+storage locks. Continued writes, missing activity data or a busy lock defer
+the snapshot for another 60 seconds. The dashboard reports observed USB
+writes separately from completed snapshots. Other drives on the same USB
+device can contribute to the counter. To confirm recording, play a recent
+clip and check its timestamp and camera angles. Once a
 snapshot's immutable copy exists, USB reconnects before slower snapshot checks,
 indexing, or duplicate deletion. This removes the lock-wait and post-copy
 processing from the intentional disconnect window; it does not guarantee zero
 interruption or eliminate SD-card I/O contention. Startup filesystem repair and
 deliberate archiving may still keep the drive unavailable while they run.
+
+## Recovered fragments
+
+Startup can move repair fragments such as `FSCK0001.REC` into the private
+`/backingfiles/maintenance-recovery-auto` folder after saving and verifying
+their contents. Small camera clips remain in place. The store is limited to
+512 files and 2 GiB, with a startup scan budget of 15 seconds and 50,000
+entries. The recording reserve takes priority. Unprocessed files remain on
+the camera. A fragment may contain incomplete or unplayable footage.
+
+In a root session, run `/root/bin/preserve-recovery.py --list` to see the IDs
+and sizes. To export one, use the exact ID from that list. Redirect the
+output to a private location with sufficient space on a separate drive.
+
+```sh
+umask 077
+/root/bin/preserve-recovery.py --export ID > /path/to/backup/recovered.mp4
+```
+
+Check the command succeeded and compare the exported file's SHA-256 with
+the first 64 characters of its ID before relying on it. To permanently
+remove only that stored copy, run
+`/root/bin/preserve-recovery.py --discard ID --confirm-discard`.
+These operations are available only to an administrator over the shell.
 
 ## Time and connection status
 

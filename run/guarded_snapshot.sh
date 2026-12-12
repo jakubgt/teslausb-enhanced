@@ -13,6 +13,7 @@ fi
 
 leave_disconnected=false
 connect_after_copy=false
+require_idle=false
 snapshot_mode=
 while [ "$#" -gt 0 ]
 do
@@ -23,6 +24,9 @@ do
     --connect-after-copy)
       connect_after_copy=true
       ;;
+    --require-idle)
+      require_idle=true
+      ;;
     fsck | nofsck)
       if [ -n "$snapshot_mode" ]
       then
@@ -32,7 +36,7 @@ do
       snapshot_mode="$1"
       ;;
     *)
-      echo "usage: $0 [--leave-disconnected|--connect-after-copy] [fsck|nofsck]" >&2
+      echo "usage: $0 [--leave-disconnected|--connect-after-copy] [--require-idle] [fsck|nofsck]" >&2
       exit 64
       ;;
   esac
@@ -55,6 +59,7 @@ then
   disable_gadget="${TESLAUSB_DISABLE_GADGET:-/root/bin/disable_gadget.sh}"
   enable_gadget="${TESLAUSB_ENABLE_GADGET:-/root/bin/enable_gadget.sh}"
   snapshot_helper="${TESLAUSB_RAW_SNAPSHOT_HELPER:-/root/bin/make_snapshot.sh}"
+  idle_helper="${TESLAUSB_IDLE_HELPER:-/root/bin/waitforidle}"
   detector="${TESLAUSB_ENCRYPTED_CLIPS_DETECTOR:-/root/bin/detect_encrypted_clips.sh}"
   path_status_helper="${TESLAUSB_ENCRYPTED_PATH_STATUS_HELPER:-/root/bin/encrypted_clips_path_status.sh}"
   gadget_active_file="${TESLAUSB_GADGET_ACTIVE_FILE:-/sys/kernel/config/usb_gadget/teslausb/UDC}"
@@ -72,6 +77,7 @@ else
   disable_gadget=/root/bin/disable_gadget.sh
   enable_gadget=/root/bin/enable_gadget.sh
   snapshot_helper=/root/bin/make_snapshot.sh
+  idle_helper=/root/bin/waitforidle
   detector=/root/bin/detect_encrypted_clips.sh
   path_status_helper=/root/bin/encrypted_clips_path_status.sh
   gadget_active_file=/sys/kernel/config/usb_gadget/teslausb/UDC
@@ -81,7 +87,7 @@ else
   lock_timeout=30
 fi
 readonly gadget_lock_dir cam_mount mutable_teslacam snapshots_root status_file envsetup
-readonly disable_gadget enable_gadget snapshot_helper detector path_status_helper
+readonly disable_gadget enable_gadget snapshot_helper idle_helper detector path_status_helper
 readonly gadget_active_file mount_command umount_command findmnt_command
 
 case "$lock_timeout" in
@@ -90,8 +96,6 @@ case "$lock_timeout" in
     exit 64
     ;;
 esac
-readonly lock_timeout
-
 if [ -r "$envsetup" ]
 then
   # shellcheck source=setup/pi/envsetup.sh
@@ -110,6 +114,19 @@ then
   }
 fi
 export -f log
+
+# Wait without holding either lock. Once the idle sample is fresh, acquire
+# both locks without waiting or defer until the next periodic attempt.
+if [ "$require_idle" = true ]
+then
+  if ! "$idle_helper"
+  then
+    log "Snapshot deferred: camera idle interval not confirmed; USB connection unchanged"
+    exit 99
+  fi
+  lock_timeout=0
+fi
+readonly lock_timeout
 
 # Cleanup may run for minutes on a nearly full card. Defer the snapshot before
 # touching USB whenever it owns the directory lock, leaving recording active.

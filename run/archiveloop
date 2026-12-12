@@ -241,6 +241,10 @@ function prepare_camera_snapshot () {
   local snapshot_status=0
   local -a snapshot_args=("$usb_mode")
 
+  if [ "${3:-}" = --require-idle ]
+  then
+    snapshot_args+=(--require-idle)
+  fi
   if [ -n "$snapshot_mode" ]
   then
     snapshot_args+=("$snapshot_mode")
@@ -248,6 +252,7 @@ function prepare_camera_snapshot () {
   /root/bin/guarded_snapshot.sh "${snapshot_args[@]}" || snapshot_status=$?
   case "$snapshot_status" in
     0)
+      rm -f -- /run/teslausb/snapshot-deferred || log "Failed to clear snapshot deferral indicator"
       update_encrypted_clip_status
       ;;
     75)
@@ -259,7 +264,8 @@ function prepare_camera_snapshot () {
       return 75
       ;;
     99)
-      log "Camera snapshot deferred while another storage or USB operation finishes"
+      touch -- /run/teslausb/snapshot-deferred || log "Failed to mark snapshot as deferred"
+      log "Camera snapshot deferred while recording, storage or USB is busy"
       return 99
       ;;
     *)
@@ -290,43 +296,26 @@ function ensure_mountpoint_is_mounted_with_retry () {
   retry ensure_mountpoint_is_mounted "$1"
 }
 
-function ensure_cam_file_is_mounted () {
-  log "Ensuring cam file is mounted..."
-  disconnect_usb_drives_from_host
-  ensure_mountpoint_is_mounted_with_retry "$CAM_MOUNT"
-  log "Ensured cam file is mounted."
-}
-
 function ensure_music_file_is_mounted () {
   log "Ensuring music backing file is mounted..."
   disconnect_usb_drives_from_host
-  ensure_mountpoint_is_mounted_with_retry "$MUSIC_MOUNT"
+  ensure_mountpoint_is_mounted_with_retry "$MUSIC_MOUNT" || return 1
   log "Ensured music drive is mounted."
 }
 
 function unmount_mount_point () {
   local mount_point="$1"
   log "Unmounting $mount_point..."
-  if umount "$mount_point" >> "$LOG_FILE" 2>&1
+  if ! umount "$mount_point" >> "$LOG_FILE" 2>&1
   then
-    log "Unmounted $mount_point."
-  else
-    log "Failed to unmount $mount_point, trying lazy unmount."
-    if umount -l "$mount_point" >> "$LOG_FILE" 2>&1
-    then
-      log "lazily unmounted $mount_point"
-    else
-      log "lazy unmount failed"
-    fi
+    log "STOP: could not unmount $mount_point; leaving USB disconnected"
+    return 78
   fi
-}
-
-function unmount_cam_file () {
-  unmount_mount_point "$CAM_MOUNT"
+  log "Unmounted $mount_point."
 }
 
 function unmount_music_file () {
-  unmount_mount_point "$MUSIC_MOUNT"
+  unmount_mount_point "$MUSIC_MOUNT" || exit 78
 }
 
 function wait_for_archive_to_be_unreachable () {
@@ -502,6 +491,10 @@ function fix_errors_in_images () {
     # behavior, but only after positively verifying the disconnected state.
     if [ "$check_mode" = if-disconnected ] && [ "$disable_status" -eq 2 ]
     then
+      if [ -n "${2:-}" ]
+      then
+        clean_disconnected_camera "$2" || exit "$?"
+      fi
       exit 0
     fi
     if ! mounted_targets=$(findmnt --kernel --raw --noheadings --output TARGET) ||
@@ -527,6 +520,10 @@ function fix_errors_in_images () {
         fix_errors_in_image "$img" || exit 78
       fi
     done
+    if [ -n "${2:-}" ]
+    then
+      clean_disconnected_camera "$2" || exit "$?"
+    fi
   )
 }
 
@@ -561,123 +558,68 @@ function filterfile {
   fi
 }
 
-function sortfile {
-  local directory
-  local tmp
-
-  touch "$1"
-  directory=$(dirname -- "$1")
-  tmp=$(mktemp "$directory/.teslausb-sort.XXXXXX")
-  if ! sort "$1" > "$tmp"
-  then
-    rm -f -- "$tmp"
-    return 1
-  fi
-  mv -f -- "$tmp" "$1"
+function archive_inventory () {
+  /usr/bin/python3 -I /root/bin/archive-inventory.py "$@"
 }
 
-function prunefile {
-  local directory
-  local tmp
-
-  sortfile "$1"
-  sortfile "$2"
-  directory=$(dirname -- "$1")
-  tmp=$(mktemp "$directory/.teslausb-prune.XXXXXX")
-  if ! comm -2 -3 "$1" "$2" > "$tmp"
+# Called only under both storage and gadget locks, after USB disconnect and
+# filesystem checks. No lazy unmount: a hidden mount is still a local writer.
+function clean_disconnected_camera () {
+  local mode="$1" status=0 source backing
+  if ! ensure_mountpoint_is_mounted_with_retry "$CAM_MOUNT"
   then
-    rm -f -- "$tmp"
-    return 1
+    log "STOP: camera mount failed; refusing cleanup"
+    return 78
   fi
-  mv -f -- "$tmp" "$1"
-}
-
-function intersect {
-  local directory
-  local tmp
-
-  sortfile "$1"
-  sortfile "$2"
-  directory=$(dirname -- "$1")
-  tmp=$(mktemp "$directory/.teslausb-intersect.XXXXXX")
-  if ! comm -1 -2 "$1" "$2" > "$tmp"
+  if ! source=$(findmnt --kernel --noheadings --raw --output SOURCE --mountpoint "$CAM_MOUNT") ||
+     [[ ! "$source" =~ ^/dev/loop[0-9]+$ ]] ||
+     ! backing=$(losetup --list --noheadings --output BACK-FILE "$source") ||
+     [ "$backing" != /backingfiles/cam_disk.bin ]
   then
-    rm -f -- "$tmp"
-    return 1
+    log "STOP: unverified camera mount; refusing cleanup"
+    return 78
   fi
-  mv -f -- "$tmp" "$1"
+  update_encrypted_clip_status
+  if [ "$mode" = boot ]
+  then
+    /root/bin/preserve-recovery.py "$CAM_MOUNT" || log "Recovery fragments retained on camera"
+  elif ! archive_inventory cleanup "$CAM_MOUNT"
+  then
+    log "Camera space or archive evidence unavailable; stopping cleanup"
+    status=1
+  fi
+  if [ "$status" -eq 0 ]
+  then
+    trim_free_space "$CAM_MOUNT" || log "Camera trim failed"
+  fi
+  unmount_mount_point "$CAM_MOUNT" || return 78
+  return "$status"
 }
 
 function clean_cam_mount {
-
-  local mode="${1:-}"
-
-  if [ "$mode" = "freespace" ]
+  local mode="$1" status=0
+  if [ "$mode" = freespace ]
   then
-    if [ -e /tmp/last_clean_time ]
+    if (( SECONDS < ${next_camera_clean:-0} ))
     then
-      read -r -d . last < /tmp/last_clean_time
-      read -r -d . now < /proc/uptime
-      if (( (now - last) < 300 ))
-      then
-        log "skipping cleaning cam mount"
-        return
-      fi
+      log "Skipping repeat camera cleanup"
+      return 0
     fi
-    cat /proc/uptime > /tmp/last_clean_time
-  fi
-
-  log "cleaning cam mount"
-  ensure_cam_file_is_mounted
-  update_encrypted_clip_status
-
-  # Delete the files that fsck "recovered". These are generally files
-  # that were deleted previously by the car or teslausb
-  find "${CAM_MOUNT}" ! -path "${CAM_MOUNT}/TeslaCam/EncryptedClips/*" \
-    \( \( -type f -name FSCK\*.REC \) -o \( -type f -name "*~[0-9].MP4" \) \) \
-    -print0 | xargs -0 rm -rf
-
-  # Delete short recordings
-  (cd "${CAM_MOUNT}"; find . -type f -name \*.mp4 \
-    ! -path './TeslaCam/EncryptedClips/*' -size -100000c -printf '%P\n' ) | xargs rm -rf
-
-  if [ "$mode" = "freespace" ]
-  then
-    # Remove files, oldest first, until there is at least 20GB of free space
- 
-    (cd "${CAM_MOUNT}"; find . -type f \
-      ! -path './TeslaCam/EncryptedClips/*' \
-      -a \( -path './TeslaCam/*' -o -path './TeslaTrackMode/*' \) \
-      -printf '%P\0') > /tmp/rmcandidates.txt
-    if [ -s /tmp/rmcandidates.txt ]
+    # A startup archive can finish while the car is already recording.
+    if ! /root/bin/waitforidle
     then
-      (cd "${CAM_MOUNT}"; xargs -a /tmp/rmcandidates.txt -0 ls -cr1) > /tmp/rmcandidatesbytime.txt
-    else
-      true > /tmp/rmcandidatesbytime.txt
+      log "Skipping post-archive cleanup because USB idle time was not confirmed"
+      return 0
     fi
- 
-    local freespace
-    while read -r line
-    do
-      freespace=$(eval "$(stat --file-system --format="echo \$((%f*%S))" "${CAM_MOUNT}/.")")
-      if ((freespace > 20000000000))
-      then
-        break;
-      fi
-      rm "${CAM_MOUNT}/$line"
-    done < /tmp/rmcandidatesbytime.txt
+    next_camera_clean=$((SECONDS + 300))
   fi
-
-  # delete directories that are now empty
-  find "$CAM_MOUNT/TeslaCam/RecentClips" "$CAM_MOUNT/TeslaCam/SavedClips" \
-    "$CAM_MOUNT/TeslaCam/SentryClips" "$CAM_MOUNT/TeslaTrackMode" -mindepth 1 -type d -empty -delete || true
-
-  # Trim the camera archive to reduce the number of blocks in the snapshot.
-  trim_free_space "$CAM_MOUNT"
-
-  unmount_cam_file
-
-  log "done cleaning cam mount"
+  fix_errors_in_images if-disconnected "$mode" || status=$?
+  case "$status" in
+    0) log "done cleaning cam mount" ;;
+    75) log "Camera cleanup deferred while storage is busy" ;;
+    78) exit 78 ;;
+    *) return "$status" ;;
+  esac
 }
 
 function create_archive_trigger_file () {
@@ -700,7 +642,7 @@ function create_archive_trigger_file () {
       ;;
   esac
 
-  touch -- "$destination_dir/$trigger_name"
+  touch -- "$destination_dir/$trigger_name" || return 1
   printf '%s%s\n' "$relative_prefix" "$trigger_name" >> "$trigger_list"
 }
 
@@ -721,114 +663,71 @@ function create_archive_trigger_file () {
 # TeslaTrackMode/
 #   lapvideo.mp4
 #   laptelemetry.csv
-function archive_teslacam_clips () {
-  log "Checking saved folder count..."
+function archive_overlay_verified () {
+  local filesystem
+  filesystem=$(findmnt --kernel --raw --noheadings --output FSTYPE --mountpoint "$1") &&
+    [ "$filesystem" = overlay ]
+}
 
+function transfer_camera_archive () {
   local -r overlaylower=/mutable/TeslaCam
-  local -r overlayupper=/tmp/cam/upper
-  local -r overlaywork=/tmp/cam/work
-  local -r overlaymerged=/tmp/cam/merged
-
-  rm -rf "$overlayupper" "$overlaywork" "$overlaymerged"
-  mkdir -p "$overlayupper" "$overlaywork" "$overlaymerged"
-
-  mount -t overlay overlay -o "lowerdir=$overlaylower,upperdir=$overlayupper,workdir=$overlaywork" "$overlaymerged"
-
-  # Build list of the files to be archived.
   local candidate_work_dir
-  if ! candidate_work_dir=$(mktemp -d \
-      "${ARCHIVE_WORK_ROOT:-/tmp}/teslausb-archive-candidates.XXXXXX")
+  local -a enabled=()
+  # The overlay lower directory must not be rotated or retargeted during
+  # transfer. This function runs in its own subshell to release the lock before
+  # any post-transfer camera cleanup.
+  SNAPSHOTS_ROOT=/backingfiles/snapshots
+  # shellcheck source=run/snapshot_lock.sh
+  source /root/bin/snapshot_lock.sh || return 1
+  acquire_snapshot_lock || return 1
+  candidate_work_dir=$(mktemp -d "${ARCHIVE_WORK_ROOT:-/tmp}/teslausb-archive-run.XXXXXX") || return 1
+  local -r overlayupper="$candidate_work_dir/upper"
+  local -r overlaywork="$candidate_work_dir/work"
+  local -r overlaymerged="$candidate_work_dir/merged"
+  local -r sentrylist="$candidate_work_dir/sentry_files"
+  local -r ignorelist="$candidate_work_dir/ignore_files"
+  mkdir -- "$overlayupper" "$overlaywork" "$overlaymerged" || return 1
+  if ! mount -t overlay overlay -o "lowerdir=$overlaylower,upperdir=$overlayupper,workdir=$overlaywork" "$overlaymerged"
   then
-    log "Could not create a private archive candidate directory"
-    umount "$overlaymerged" || log "Failed to unmount archive overlay after candidate setup error"
+    log "Could not mount camera archive overlay"
+    # Only empty directories from this run may be removed on mount failure.
+    rmdir -- "$overlaymerged" "$overlaywork" "$overlayupper" "$candidate_work_dir" || true
     return 1
   fi
-  chmod 0700 "$candidate_work_dir"
-  local -r sentrylist="$candidate_work_dir/sentry_files"
-  local -r sentrylist_archived="$candidate_work_dir/sentry_files_archived"
-  local -r sentrylist_previously_archived=/mutable/sentry_files_archived
-  local -r ignorelist="$candidate_work_dir/ignore_files"
+  # Never recursively remove a workspace if unmount failed. The fallback
+  # path must outlive this function, but is private to this subshell.
+  archive_cleanup_root="$candidate_work_dir"
+  trap 'umount -- "$archive_cleanup_root/merged" && rm -rf -- "$archive_cleanup_root"' EXIT
+  archive_overlay_verified "$overlaymerged" || return 1
+  if [ "${ARCHIVE_SAVEDCLIPS:-true}" = true ]; then enabled+=(SavedClips); fi
+  if [ "${ARCHIVE_SENTRYCLIPS:-true}" = true ]; then enabled+=(SentryClips); fi
+  if [ "${ARCHIVE_TRACKMODECLIPS:-true}" = true ]; then enabled+=(TeslaTrackMode); fi
+  if [ "${ARCHIVE_RECENTCLIPS:-false}" = true ]; then enabled+=(RecentClips); fi
+  archive_inventory prepare "$candidate_work_dir" "${enabled[@]}" || return 1
 
-  # Find files by name only. Don't follow the symlinks yet, since that
-  # would cause all snapshots to be mounted.
-  local -a savedclipsopt
-  local -a sentryclipsopt
-  local -a trackmodeclipsopt
-  local -a recentclipsopt
-  if [ "${ARCHIVE_SAVEDCLIPS:-true}" = "true" ]
-  then
-    savedclipsopt=("-path" "./SavedClips/*")
-  else
-    savedclipsopt=("-false")
-  fi
-  if [ "${ARCHIVE_SENTRYCLIPS:-true}" = "true" ]
-  then
-    sentryclipsopt=("-o" "-path" "./SentryClips/*")
-  fi
-  if [ "${ARCHIVE_TRACKMODECLIPS:-true}" = "true" ]
-  then
-    trackmodeclipsopt=("-o" "-path" "./TeslaTrackMode/*")
-  fi
-  if [ "${ARCHIVE_RECENTCLIPS:-false}" = "true" ]
-  then
-    recentclipsopt=("-o" "-path" "./RecentClips/*")
-  fi
-  true > "$sentrylist"
-  (cd "$overlaylower"; find . \( \( "${savedclipsopt[@]}" "${sentryclipsopt[@]}" "${trackmodeclipsopt[@]}" "${recentclipsopt[@]}" \) -type l \) \
-        -a -fprintf "$sentrylist" '%P\n')
-
-  # Copy lists of previously-archived files from /mutable
-  if [ -r "${sentrylist_previously_archived}" ]
-  then
-    cp "${sentrylist_previously_archived}" "${sentrylist_archived}"
-  fi
-
-  # Remove files that no longer exist in snapshots from the
-  # "previously archived" list, so the list doesn't keep growing.
-  intersect "${sentrylist_archived}" "${sentrylist}"
-
-  # Remove previously-archived files from the archive candidate list
-  prunefile "${sentrylist}" "${sentrylist_archived}"
-
-  # ${sentrylist} is now a list of files that haven't been archived yet.
-  # Remove short recordings from this list. This requires following the
-  # links and looking at the files themselves.
-  if [ -s "${sentrylist}" ]
-  then
-    (cd "$overlaymerged"; xargs -a "${sentrylist}" echo "find -L" | while read -r line
-        do
-          eval "$line \( -name \*.mp4 -a -size -100000c -printf '%p\n' \)"
-        done) > "${ignorelist}"
-  else
-    true > "${ignorelist}"
-  fi
-
-  # remove the short files from the list of files to be archived
-  prunefile "${sentrylist}" "${ignorelist}"
-
-  # apply custom removals/additions
-  filterfile "${sentrylist}"
+  # Pass paths as data. The hook can change the list, so revalidate all
+  # final candidates and measure regular files without evaluating filenames.
+  filterfile "$sentrylist" || return 1
   # Re-apply the built-in boundary after the trusted root archive-filter hook.
   # The helper resolves candidate symlinks without opening recording contents,
   # and removes literal or aliased paths that reach EncryptedClips.
   if ! /root/bin/detect_encrypted_clips.sh --prune-archive-list "$sentrylist" \
-      --archive-root "$overlaymerged"
+      --archive-root "$overlaymerged" --short-list "$ignorelist"
   then
-    log "Failed to enforce the EncryptedClips archive exclusion"
-    rm -rf -- "$candidate_work_dir"
-    umount "$overlaymerged" || log "Failed to unmount archive overlay after policy error"
+    log "Failed to verify the archive candidate list"
     return 1
   fi
 
-  local -r sentry_count=$(grep -c -v TeslaTrackMode "$sentrylist")
-  local -r trackmode_count=$(grep -c TeslaTrackMode "$sentrylist")
-  local -r ignore_count=$(wc -l < "$ignorelist")
+  local counts sentry_count trackmode_count saved_event_count sentry_event_count ignore_count
+  counts=$(awk -F / '
+    $1 == "TeslaTrackMode" {track++; next}
+    {other++}
+    $1 == "SavedClips" {saved[$2]=1}
+    $1 == "SentryClips" {sentry[$2]=1}
+    END {print other+0, track+0, length(saved), length(sentry)}' "$sentrylist") || return 1
+  read -r sentry_count trackmode_count saved_event_count sentry_event_count <<< "$counts" || return 1
+  ignore_count=$(wc -l < "$ignorelist") || return 1
   local -r total_count=$((sentry_count + trackmode_count))
-
-  # extract some noteworthy info from the file list
-  local -r saved_event_count=$(grep 'SavedClips/' < "$sentrylist" | sed 's/[^\/]\+$//' | sort -u  | wc -l)
-  local -r sentry_event_count=$(grep 'SentryClips/' < "$sentrylist" | sed 's/[^\/]\+$//' | sort -u  | wc -l)
-
   local -r event_count=$((saved_event_count + sentry_event_count))
 
   log "There are $event_count event folder(s) with $sentry_count file(s) and $trackmode_count track mode file(s) to move." \
@@ -839,30 +738,11 @@ function archive_teslacam_clips () {
   then
     log "Starting recording archiving"
     local -r start_ts=$(date --utc --date "now" +%s)
-    local archive_run_dir
-    local archive_error_log
-    local pending_manifest
-    local pending_files
-    local pending_bytes
-    local transferred_files=0
-    local transferred_bytes=0
-    local status_started
-    local status_finished
-    status_started=$(archive_timestamp)
-    if ! archive_run_dir=$(mktemp -d \
-        "${ARCHIVE_WORK_ROOT:-/tmp}/teslausb-archive-run.XXXXXX")
-    then
-      status_finished=$(archive_timestamp)
-      archive_status_write error "$status_started" "$status_finished" \
-        0 0 0 0 'Could not create a private archive work directory' \
-        || log 'Failed to update archive status'
-      log 'Could not create a private archive work directory'
-      rm -rf -- "$candidate_work_dir"
-      umount "$overlaymerged" || log "Failed to unmount archive overlay after work-directory error"
-      return 1
-    fi
-    archive_error_log="$archive_run_dir/archive-error.log"
-    pending_manifest="$archive_run_dir/pending.tsv"
+    local -r archive_error_log="$candidate_work_dir/archive-error.log"
+    local -r pending_manifest="$candidate_work_dir/pending.tsv"
+    local pending_files pending_bytes transferred_files transferred_bytes stats
+    local status_started status_finished
+    status_started=$(archive_timestamp) || return 1
     if ! archive_manifest_create "$overlaymerged" "$sentrylist" "$pending_manifest"
     then
       log "Failed to create archive integrity manifest"
@@ -870,12 +750,15 @@ function archive_teslacam_clips () {
       archive_status_write error "$status_started" "$status_finished" \
         0 0 0 0 'A recording changed while the archive manifest was created' \
         || log 'Failed to update archive status'
-      rm -rf -- "$archive_run_dir"
-      rm -rf -- "$candidate_work_dir"
-      umount "$overlaymerged" || log "Failed to unmount archive overlay after manifest error"
       return 1
     fi
-    read -r pending_files pending_bytes < <(archive_manifest_stats "$pending_manifest")
+    stats=$(archive_manifest_stats "$pending_manifest") || return 1
+    read -r pending_files pending_bytes <<< "$stats" || return 1
+    if [ "$pending_files" != "$total_count" ]
+    then
+      log "Archive inventory changed before transfer"
+      return 1
+    fi
     archive_status_write running "$status_started" '' \
       "$pending_files" "$pending_bytes" 0 0 'Archive transfer in progress' \
       || log 'Failed to update archive status'
@@ -897,32 +780,29 @@ function archive_teslacam_clips () {
     /root/bin/send-push-message "$NOTIFICATION_TITLE:" "$message" start || log "failed to send push message"
 
     # setup trigger files
-    local -r triggerdir=/tmp/triggers
-    local -r triggerlist=/tmp/triggers.txt
-    rm -rf "${triggerdir}"
-    mkdir -p "${triggerdir}/SentryClips"
-    mkdir -p "${triggerdir}/SavedClips"
-    mkdir -p "${triggerdir}/RecentClips"
-    true > "${triggerlist}"
+    local -r triggerdir="$candidate_work_dir/triggers"
+    local -r triggerlist="$candidate_work_dir/triggers.txt"
+    mkdir -p -- "$triggerdir/SentryClips" "$triggerdir/SavedClips" "$triggerdir/RecentClips" || return 1
+    : > "$triggerlist" || return 1
     if [ -n "${TRIGGER_FILE_SAVED+x}" ]
     then
       create_archive_trigger_file "$triggerdir/SavedClips" \
-        "$TRIGGER_FILE_SAVED" 'SavedClips/' "$triggerlist"
+        "$TRIGGER_FILE_SAVED" 'SavedClips/' "$triggerlist" || return 1
     fi
     if [ -n "${TRIGGER_FILE_SENTRY+x}" ]
     then
       create_archive_trigger_file "$triggerdir/SentryClips" \
-        "$TRIGGER_FILE_SENTRY" 'SentryClips/' "$triggerlist"
+        "$TRIGGER_FILE_SENTRY" 'SentryClips/' "$triggerlist" || return 1
     fi
     if [ -n "${TRIGGER_FILE_RECENT+x}" ]
     then
       create_archive_trigger_file "$triggerdir/RecentClips" \
-        "$TRIGGER_FILE_RECENT" 'RecentClips/' "$triggerlist"
+        "$TRIGGER_FILE_RECENT" 'RecentClips/' "$triggerlist" || return 1
     fi
     if [ -n "${TRIGGER_FILE_ANY+x}" ]
     then
       create_archive_trigger_file "$triggerdir" \
-        "$TRIGGER_FILE_ANY" '' "$triggerlist"
+        "$TRIGGER_FILE_ANY" '' "$triggerlist" || return 1
     fi
 
     export ARCHIVE_ERROR_LOG="$archive_error_log"
@@ -935,45 +815,15 @@ function archive_teslacam_clips () {
       archive_success=false
     fi
     unset ARCHIVE_ERROR_LOG
-    read -r transferred_files transferred_bytes \
-      < <(archive_manifest_removed_stats "$overlaymerged" "$pending_manifest")
-
-    local -i sentry_archived=0
-    local -i trackmode_archived=0
-
-    while read -r line
-    do
-      if [[ ! -L "$overlaymerged/$line" ]]
-      then
-        case $line in
-          TeslaTrackMode*)
-            trackmode_archived=$((trackmode_archived + 1))
-            ;;
-          *)
-            sentry_archived=$((sentry_archived + 1))
-            ;;
-        esac
-        echo "$line" >> "${sentrylist_archived}"
-      fi
-    done < "${sentrylist}"
-
-    # copy the list of archived files back to /mutable if it has changed
-    if ! diff -q -N "${sentrylist_archived}" "${sentrylist_previously_archived}" > /dev/null
+    archive_overlay_verified "$overlaymerged" || return 1
+    stats=$(archive_manifest_removed_stats "$overlaymerged" "$pending_manifest") || return 1
+    read -r transferred_files transferred_bytes <<< "$stats" || return 1
+    if [ "$transferred_files" != "$pending_files" ] || [ "$transferred_bytes" != "$pending_bytes" ]
     then
-        cp "${sentrylist_archived}" "${sentrylist_previously_archived}.new"
-        mv "${sentrylist_previously_archived}.new" "${sentrylist_previously_archived}"
+      archive_success=false
+      message="Archive verification incomplete. "
     fi
-
-    message+="Archived "
-    if [[ $sentry_count -gt 0 && $trackmode_count -gt 0 ]]
-    then
-      message+="${trackmode_archived} trackmode files and ${sentry_archived} other files"
-    elif [[ $sentry_count -gt 0 ]]
-    then
-      message+="${sentry_archived} files"
-    else
-      message+="${trackmode_archived} trackmode files"
-    fi
+    message+="Archived $transferred_files file(s)"
     local -r end_ts=$(date --utc --date "now" +%s)
     local -r delta=$((end_ts - start_ts))
     message+=" in $(convert_seconds_to_nice_time $delta)"
@@ -997,34 +847,54 @@ function archive_teslacam_clips () {
         "$transferred_files" "$transferred_bytes" "$message" \
         || log 'Failed to update archive status'
     fi
-    rm -rf -- "$archive_run_dir"
+    if [ "$archive_success" != true ]
+    then
+      return 74
+    fi
   else
-    archive_retry_reset
+    : > "$candidate_work_dir/pending.tsv" || return 1
+    archive_retry_reset || return 1
     archive_status_write idle '' "$(archive_timestamp)" 0 0 0 0 \
       'No recordings are pending' || log 'Failed to update archive status'
   fi
 
-  # overlayfs behavior is undefined if the lower is changed while the overlay is active, so umount first
-  umount "$overlaymerged"
-  rm -rf -- "$candidate_work_dir"
+  # Do not update history or clean the live image on any partial transfer,
+  # inventory failure, failed unmount or loss of the expected overlay.
+  archive_overlay_verified "$overlaymerged" || return 1
+  umount -- "$overlaymerged" || return 1
+  trap - EXIT
+  local result=0
+  archive_inventory complete "$candidate_work_dir" || result=1
+  rm -rf -- "$candidate_work_dir" || return 1
+  return "$result"
+}
 
-  if archive_is_reachable
+function archive_teslacam_clips () {
+  log "Checking camera archive inventory..."
+  local transfer_status=0
+  ( transfer_camera_archive ) || transfer_status=$?
+  if [ "$transfer_status" -ne 0 ]
   then
-    if [ "$archive_success" = "true" ]
+    log "Archive not fully verified; skipping camera cleanup"
+    if [ "$transfer_status" -ne 74 ]
     then
-      clean_cam_mount freespace
-    else
-      log "Skipping cleaning step after archive error"
+      archive_status_write error '' "$(archive_timestamp)" 0 0 0 0 \
+        'Archive or inventory failed. Camera cleanup skipped.' || log 'Failed to update archive status'
     fi
+    return 1
+  fi
+  if [ -s /mutable/teslausb/archive-verified.tsv ] && archive_is_reachable
+  then
+    clean_cam_mount freespace || return 1
   else
-    log "Archive not reachable, assuming user drove away, skipping cleaning step"
+    log "No verified camera cleanup available or archive unreachable"
   fi
 }
 
 function copy_music_files () {
   log "Starting music sync..."
 
-  ensure_music_file_is_mounted
+  ensure_music_file_is_mounted || return 1
 
   /root/bin/copy-music.sh
 
@@ -1103,9 +973,8 @@ function snapshotloop {
   while true
   do
     sleep "$next_snapshot_delay"
-    /root/bin/waitforidle || true
     local snapshot_status=0
-    prepare_camera_snapshot '' --connect-after-copy || snapshot_status=$?
+    prepare_camera_snapshot '' --connect-after-copy --require-idle || snapshot_status=$?
     if [ "$snapshot_status" -ne 0 ] && [ "$snapshot_status" -ne 75 ] && [ "$snapshot_status" -ne 99 ]
     then
       log "Background camera snapshot failed with status $snapshot_status"
@@ -1238,13 +1107,16 @@ logrotator &
 wifichecker &
 
 fix_errors_in_images || exit "$?"
-# always remove files that fsck recoverd
-clean_cam_mount boot
+if has_cam_disk
+then
+  clean_cam_mount boot
+fi
 
 # Retention and snapshot workers must not start before the live image checks
 # succeed. Exit 78 is terminal until an operator investigates and restarts.
 if has_cam_disk
 then
+  /usr/bin/python3 -I /root/bin/recording-watchdog.py &
   snapshotloop &
   freespacemanager &
 fi

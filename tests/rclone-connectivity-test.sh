@@ -248,16 +248,21 @@ then
     actual=0
     bash -eu "$stage/transfer.sh" "$source_dir" "$TEST_TMP/list" || actual=$?
     [ "$actual" -eq 74 ] || { cat "$LOG_FILE"; fail 'same-size different bytes passed verification'; }
-    [ -f "$source_dir/clip one.mp4" ] && [ ! -e "$destination/.teslausb-manifests" ] ||
+    if [ ! -f "$source_dir/clip one.mp4" ] || [ -e "$destination/.teslausb-manifests" ]; then
       fail 'verification failure removed source or published a manifest'
+    fi
     actual=0
     RCLONE_DRY_RUN=true bash -eu "$stage/transfer.sh" "$source_dir" "$TEST_TMP/list" || actual=$?
-    [ "$actual" -eq 64 ] && [ -f "$source_dir/clip one.mp4" ] || fail 'dry run allowed cleanup'
+    if [ "$actual" -ne 64 ] || [ ! -f "$source_dir/clip one.mp4" ]; then
+      fail 'dry run allowed cleanup'
+    fi
     printf 'RCLONE_FLAGS=(--ignore-times)\n' >> "$stage/envsetup.sh"
     bash -eu "$stage/transfer.sh" "$source_dir" "$TEST_TMP/list" ||
       { cat "$LOG_FILE"; fail 'valid transfer rejected'; }
-    [ "$(cat "$destination/clip one.mp4")" = abcd ] && [ ! -e "$source_dir/clip one.mp4" ] &&
-      grep -Fq 'clip one.mp4' "$destination"/.teslausb-manifests/*.tsv || fail 'incomplete verified transfer'
+    if [ "$(cat "$destination/clip one.mp4")" != abcd ] || [ -e "$source_dir/clip one.mp4" ] ||
+       ! grep -Fq 'clip one.mp4' "$destination"/.teslausb-manifests/*.tsv; then
+      fail 'incomplete verified transfer'
+    fi
   )
 else
   printf 'Skipping local backend fixture on this host without /usr/bin/rclone\n'
