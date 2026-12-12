@@ -176,7 +176,7 @@ fi
 assert_contains "$bundle/SOURCE-METADATA" "teslausb_source_commit=$source_commit"
 assert_contains "$bundle/SOURCE-METADATA" "pi_gen_commit=$pi_gen_commit"
 assert_contains "$bundle/SOURCE-METADATA" \
-  'official_pi_gen_commit=ca8aeed0ae300c2a89f55ce9617d5f96a27e99e5'
+  'official_pi_gen_commit=ac7da68984dee90bee0e581a3dd2af067ec824bd'
 (
   cd "$bundle"
   sha256sum -c SOURCE-MANIFEST.sha256 > /dev/null

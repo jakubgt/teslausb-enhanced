@@ -16,13 +16,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install validation dependencies
         run: |
           sudo apt-get update
           sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y \
             bash dash ffmpeg g++ jq libfuse-dev libnginx-mod-http-fancyindex nginx \
-            pkg-config python3 rsync shellcheck sudo
+            pkg-config python3 rclone rsync shellcheck sudo
       - name: Run ShellCheck
         shell: bash
         run: |
@@ -90,7 +90,7 @@ jobs:
       - name: Install browser test runtime
         shell: bash
         run: |
-          npm install --prefix "$RUNNER_TEMP/teslausb-browser" --no-audit --no-fund playwright@1.62.1
+          npm install --prefix "$RUNNER_TEMP/teslausb-browser" --no-audit --no-fund playwright@1.66.0
           "$RUNNER_TEMP/teslausb-browser/node_modules/.bin/playwright" install --with-deps chromium
       - name: Test modern UI in Chromium with local fixture recordings
         shell: bash
