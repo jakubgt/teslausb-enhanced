@@ -3,15 +3,29 @@
 # A quiet drive may have been idle since boot. Require a full quiet interval
 # from the same storage process, even if no initial write burst was observed.
 # Any positive count resets the window. Never infer idle from broken telemetry.
+function controllers_unbound () {
+  # libcomposite can be unloaded after disconnect, removing the configfs
+  # gadget directory. Missing configfs entries alone never establish idle.
+  local controller binding seen=false
+  for controller in /sys/class/udc/*
+  do
+    [ -d "$controller" ] || return 1
+    if ! binding=$(cat -- "$controller/function") || [ -n "$binding" ]
+    then
+      return 1
+    fi
+    seen=true
+  done
+  [ "$seen" = true ]
+}
+
 function sample_storage () {
-  local status=0 pid binding udc written started
+  local status=0 pid written started
   pid=$(pgrep -x file-storage) || status=$?
   if [ "$status" -eq 1 ] && [ -z "$pid" ]
   then
     # A missing process is conclusive only when USB is already disconnected.
-    udc=/sys/kernel/config/usb_gadget/teslausb/UDC
-    if { [ -d /sys/kernel/config/usb_gadget ] && [ ! -d /sys/kernel/config/usb_gadget/teslausb ]; } ||
-       { binding=$(cat -- "$udc") && [ -z "$binding" ]; }
+    if controllers_unbound
     then
       sample_token=disconnected
       return 0

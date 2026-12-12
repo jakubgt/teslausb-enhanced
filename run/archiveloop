@@ -296,13 +296,6 @@ function ensure_mountpoint_is_mounted_with_retry () {
   retry ensure_mountpoint_is_mounted "$1"
 }
 
-function ensure_music_file_is_mounted () {
-  log "Ensuring music backing file is mounted..."
-  disconnect_usb_drives_from_host
-  ensure_mountpoint_is_mounted_with_retry "$MUSIC_MOUNT" || return 1
-  log "Ensured music drive is mounted."
-}
-
 function unmount_mount_point () {
   local mount_point="$1"
   log "Unmounting $mount_point..."
@@ -312,10 +305,6 @@ function unmount_mount_point () {
     return 78
   fi
   log "Unmounted $mount_point."
-}
-
-function unmount_music_file () {
-  unmount_mount_point "$MUSIC_MOUNT" || exit 78
 }
 
 function wait_for_archive_to_be_unreachable () {
@@ -444,9 +433,10 @@ function fix_errors_in_images () {
         ;;
     esac
     export TESLAUSB_GADGET_LOCK_HELD=1
-    if [ "${2:-}" = freespace ] && ! /root/bin/waitforidle --verify "${3:-}"
+    if [[ "${2:-}" = freespace || "${2:-}" = music ]] &&
+       ! /root/bin/waitforidle --verify "${3:-}"
     then
-      log "Post-archive cleanup deferred: USB activity changed while taking locks"
+      log "Archive maintenance deferred: USB activity changed while taking locks"
       exit 75
     fi
     if ! configfs_root=$(findmnt -o TARGET -n configfs) ||
@@ -498,7 +488,7 @@ function fix_errors_in_images () {
     then
       if [ -n "${2:-}" ]
       then
-        clean_disconnected_camera "$2" || exit "$?"
+        run_disconnected_maintenance "$2" || exit "$?"
       fi
       exit 0
     fi
@@ -527,7 +517,7 @@ function fix_errors_in_images () {
     done
     if [ -n "${2:-}" ]
     then
-      clean_disconnected_camera "$2" || exit "$?"
+      run_disconnected_maintenance "$2" || exit "$?"
     fi
   )
 }
@@ -569,35 +559,45 @@ function archive_inventory () {
 
 # Called only under both storage and gadget locks, after USB disconnect and
 # filesystem checks. No lazy unmount: a hidden mount is still a local writer.
-function clean_disconnected_camera () {
-  local mode="$1" status=0 source backing
-  if ! ensure_mountpoint_is_mounted_with_retry "$CAM_MOUNT"
+function run_disconnected_maintenance () {
+  local mode="$1" status=0 source backing mount_point image
+  case "$mode" in
+    boot|freespace) mount_point="$CAM_MOUNT"; image=/backingfiles/cam_disk.bin ;;
+    music) mount_point="$MUSIC_MOUNT"; image=/backingfiles/music_disk.bin ;;
+    *) return 78 ;;
+  esac
+  if ! ensure_mountpoint_is_mounted_with_retry "$mount_point"
   then
-    log "STOP: camera mount failed; refusing cleanup"
+    log "STOP: $mount_point mount failed; refusing maintenance"
     return 78
   fi
-  if ! source=$(findmnt --kernel --noheadings --raw --output SOURCE --mountpoint "$CAM_MOUNT") ||
+  if ! source=$(findmnt --kernel --noheadings --raw --output SOURCE --mountpoint "$mount_point") ||
      [[ ! "$source" =~ ^/dev/loop[0-9]+$ ]] ||
      ! backing=$(losetup --list --noheadings --output BACK-FILE "$source") ||
-     [ "$backing" != /backingfiles/cam_disk.bin ]
+     [ "$backing" != "$image" ]
   then
-    log "STOP: unverified camera mount; refusing cleanup"
+    log "STOP: unverified mount at $mount_point; refusing maintenance"
     return 78
   fi
-  update_encrypted_clip_status
-  if [ "$mode" = boot ]
+  if [ "$mode" = music ]
   then
-    /root/bin/preserve-recovery.py "$CAM_MOUNT" || log "Recovery fragments retained on camera"
-  elif ! archive_inventory cleanup "$CAM_MOUNT"
-  then
-    log "Camera space or archive evidence unavailable; stopping cleanup"
-    status=1
+    /root/bin/copy-music.sh || status=1
+  else
+    update_encrypted_clip_status
+    if [ "$mode" = boot ]
+    then
+      /root/bin/preserve-recovery.py "$CAM_MOUNT" || log "Recovery fragments retained on camera"
+    elif ! archive_inventory cleanup "$CAM_MOUNT"
+    then
+      log "Camera space or archive evidence unavailable; stopping cleanup"
+      status=1
+    fi
   fi
   if [ "$status" -eq 0 ]
   then
-    trim_free_space "$CAM_MOUNT" || log "Camera trim failed"
+    trim_free_space "$mount_point" || log "Trim failed at $mount_point"
   fi
-  unmount_mount_point "$CAM_MOUNT" || return 78
+  unmount_mount_point "$mount_point" || return 78
   return "$status"
 }
 
@@ -897,16 +897,16 @@ function archive_teslacam_clips () {
 }
 
 function copy_music_files () {
-  log "Starting music sync..."
-
-  ensure_music_file_is_mounted || return 1
-
-  /root/bin/copy-music.sh
-
-  # Trim the empty space from the music archive.
-  trim_free_space "$MUSIC_MOUNT"
-
-  unmount_music_file
+  local idle_sample status=0
+  if ! idle_sample=$(/root/bin/waitforidle --sample) || [ -z "$idle_sample" ]
+  then
+    log "Skipping music sync because USB idle time was not confirmed"
+    return 1
+  fi
+  # Keep both locks until the music filesystem has been unmounted.
+  fix_errors_in_images if-disconnected music "$idle_sample" || status=$?
+  if [ "$status" -eq 78 ]; then exit 78; fi
+  return "$status"
 }
 
 function has_cam_disk () {
@@ -1175,7 +1175,16 @@ do
   if has_cam_disk
   then
     snapshot_status=0
-    prepare_camera_snapshot || snapshot_status=$?
+    prepare_camera_snapshot '' --leave-disconnected --require-idle || snapshot_status=$?
+    if [ "$snapshot_status" -eq 99 ]
+    then
+      # No USB change was made. Retry without pretending the archive went
+      # away or allowing the music step to interrupt an active recording.
+      /root/bin/awake_stop || true
+      slowblink
+      sleep 60
+      continue
+    fi
     if [ "$snapshot_status" -ne 0 ]
     then
       camera_archive_allowed=false

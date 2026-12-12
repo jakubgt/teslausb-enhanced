@@ -15,12 +15,14 @@ function sleep { sample=$((sample + 1)); }
 function pgrep {
   case "$strategy" in
     error) return 2 ;;
+    disconnected) return 1 ;;
     multiple) printf '1\n2\n' ;;
     *) printf '1\n' ;;
   esac
 }
 # shellcheck disable=SC2317,SC2329
 function awk {
+  if [[ "$2" == */stat ]]; then echo 77; return; fi
   case "$strategy" in
     quiet) echo 100 ;;
     burst) if [ "$sample" -lt 4 ]; then echo 100; else echo 500; fi ;;
@@ -43,6 +45,28 @@ for strategy in quiet burst
 do
   bash -eu "$repo/run/waitforidle"
 done
+strategy=quiet
+token=$(bash -eu "$repo/run/waitforidle" --sample)
+[ "$token" = 1:77:100 ]
+bash -eu "$repo/run/waitforidle" --verify "$token"
+for changed in 1:77:101 2:77:100 1:78:100 disconnected
+do
+  if bash -eu "$repo/run/waitforidle" --verify "$changed"; then exit 1; fi
+done
+
+# Unloaded libcomposite can remove configfs. At least one controller must
+# exist, and every controller function must be readable and unbound.
+sed "s@/sys/class/udc/@$fixture/udc/@g" "$repo/run/waitforidle" > "$fixture/idle"
+strategy=disconnected
+if bash -eu "$fixture/idle" --sample; then exit 1; fi
+mkdir -p "$fixture/udc/first" "$fixture/udc/second"
+: > "$fixture/udc/first/function"
+if bash -eu "$fixture/idle" --sample 2>/dev/null; then exit 1; fi
+echo "mass storage" > "$fixture/udc/second/function"
+if bash -eu "$fixture/idle" --sample; then exit 1; fi
+: > "$fixture/udc/second/function"
+[ "$(bash -eu "$fixture/idle" --sample)" = disconnected ]
+bash -eu "$fixture/idle" --verify disconnected
 unset -f sleep pgrep awk
 
 # Load the real transfer gate. Force each failure before the next step, using
@@ -101,6 +125,7 @@ done
 # Literal names, including shell punctuation and spaces, reach the size check.
 # An unresolved name must abort the batch, never silently produce an empty list.
 mkdir -p "$fixture/root/SavedClips/event"
+# shellcheck disable=SC2016
 name='SavedClips/event/clip (test) $value ; 1.mp4'
 truncate -s 100000 "$fixture/root/$name"
 touch "$fixture/root/SavedClips/event/short clip.mp4"
