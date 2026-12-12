@@ -41,16 +41,16 @@ See the [changelog](CHANGELOG.md) for details.
 | Item | Status |
 | --- | --- |
 | Source version | **2.1.1** |
-| Image release | [**v2.1.0 — official release**](https://github.com/jakubgt/teslausb-enhanced/releases/tag/v2.1.0) |
+| Image release | [**v2.1.1 — official release**](https://github.com/jakubgt/teslausb-enhanced/releases/tag/v2.1.1) |
 | Primary hardware | Raspberry Pi Zero 2 W |
 | Operating system | 64-bit Raspberry Pi OS Lite, Debian Trixie, arm64 |
-| Image download | [`teslausb-enhanced-v2.1.0-pi-zero-2w-arm64-trixie.img.xz`](https://github.com/jakubgt/teslausb-enhanced/releases/download/v2.1.0/teslausb-enhanced-v2.1.0-pi-zero-2w-arm64-trixie.img.xz) |
+| Image download | [`teslausb-enhanced-v2.1.1-pi-zero-2w-arm64-trixie.img.xz`](https://github.com/jakubgt/teslausb-enhanced/releases/download/v2.1.1/teslausb-enhanced-v2.1.1-pi-zero-2w-arm64-trixie.img.xz) |
 | Image integrity | Use the matching `.img.xz.sha256`, `.image-metadata.json`, and `.packages.tsv` assets from the same release |
-| Image SHA-256 | [Matching v2.1.0 checksum file](https://github.com/jakubgt/teslausb-enhanced/releases/download/v2.1.0/teslausb-enhanced-v2.1.0-pi-zero-2w-arm64-trixie.img.xz.sha256) |
-| Image source | [`12127a8`](https://github.com/jakubgt/teslausb-enhanced/commit/12127a8ed75a3ca9e0712ee6b04a51d61faf05e0) |
+| Image SHA-256 | [Matching v2.1.1 checksum file](https://github.com/jakubgt/teslausb-enhanced/releases/download/v2.1.1/teslausb-enhanced-v2.1.1-pi-zero-2w-arm64-trixie.img.xz.sha256) |
+| Image source | [`6dd3d9a`](https://github.com/jakubgt/teslausb-enhanced/commit/6dd3d9a30ce256ad2f91ac286407fc59388ece8a) |
 
-The v2.1.0 image and matching verification assets are publicly downloadable
-from the [official release](https://github.com/jakubgt/teslausb-enhanced/releases/tag/v2.1.0).
+The v2.1.1 image and matching verification assets are publicly downloadable
+from the [official release](https://github.com/jakubgt/teslausb-enhanced/releases/tag/v2.1.1).
 The published image retains its original build, source commit, and checksums.
 Future image builds are created as drafts for review before publication.
 
@@ -59,6 +59,12 @@ Pi Imager cannot authenticate to a private release URL itself.
 
 <details>
 <summary>Earlier images and retained build identifiers</summary>
+
+The [v2.1.0 image](https://github.com/jakubgt/teslausb-enhanced/releases/tag/v2.1.0)
+remains available from commit
+[`12127a8`](https://github.com/jakubgt/teslausb-enhanced/commit/12127a8ed75a3ca9e0712ee6b04a51d61faf05e0)
+with compressed-image SHA-256
+`8305c58038f5350244ac3035baaf3e682a1165f74d7472218165521ed0ba89d8`.
 
 The earlier [v2.0.0 image](https://github.com/jakubgt/teslausb-enhanced/releases/tag/v2.0.0)
 keeps its original source commit
@@ -153,15 +159,15 @@ success. Do not reformat a populated card to resolve a checker-memory error.
 
 ### Flash and configure
 
-1. Download the [v2.1.0 image](https://github.com/jakubgt/teslausb-enhanced/releases/download/v2.1.0/teslausb-enhanced-v2.1.0-pi-zero-2w-arm64-trixie.img.xz)
-   and its [matching checksum](https://github.com/jakubgt/teslausb-enhanced/releases/download/v2.1.0/teslausb-enhanced-v2.1.0-pi-zero-2w-arm64-trixie.img.xz.sha256)
-   from the [official release](https://github.com/jakubgt/teslausb-enhanced/releases/tag/v2.1.0).
+1. Download the [v2.1.1 image](https://github.com/jakubgt/teslausb-enhanced/releases/download/v2.1.1/teslausb-enhanced-v2.1.1-pi-zero-2w-arm64-trixie.img.xz)
+   and its [matching checksum](https://github.com/jakubgt/teslausb-enhanced/releases/download/v2.1.1/teslausb-enhanced-v2.1.1-pi-zero-2w-arm64-trixie.img.xz.sha256)
+   from the [official release](https://github.com/jakubgt/teslausb-enhanced/releases/tag/v2.1.1).
 2. Verify the image digest before flashing. It must exactly match the digest in
-   that image's `.img.xz.sha256` file. For the version 2.1.0 image, use Windows
+   that image's `.img.xz.sha256` file. For the version 2.1.1 image, use Windows
    PowerShell:
 
    ```powershell
-   Get-FileHash .\teslausb-enhanced-v2.1.0-pi-zero-2w-arm64-trixie.img.xz -Algorithm SHA256
+   Get-FileHash .\teslausb-enhanced-v2.1.1-pi-zero-2w-arm64-trixie.img.xz -Algorithm SHA256
    ```
 
    When testing another release, use its exact downloaded filename and checksum.
@@ -271,23 +277,23 @@ See [USB gadget repair](doc/USBGadgetRepair.md).
 
 ## Upgrading an existing installation
 
-The September 2026 source updates add a day-scoped viewer, **Refresh recordings**,
-snapshot/library freshness labels, and storage/clock/recovery evidence in
-**Tools > Advanced maintenance**. Refresh reads the existing index; it does not
-force a snapshot, disconnect USB, or make still-live footage appear immediately.
-Failed refreshes retain the previous library and identify it as not refreshed.
+Publishing a release does not automatically update a Pi. Back up configuration,
+keys and recordings before changing the installation. Flashing erases the card.
 
-The health panel distinguishes backing-card free space from the car's virtual
-camera drive, which it does not inspect while recording. It shows the cleanup
-reserve, finalized snapshot metadata, and completed-release evidence when
-available. Recovery-backup allocation can include shared blocks: it is not a
-promise of reclaimable space, and the panel does not delete backups.
+**If your installer is v2.1.0 or older**, keep the working card and set up
+the new image on a spare card. Older installers can ignore a supplied archive
+and fetch upstream code. Avoid the generic upgrade command on those systems.
 
-For viewer controls, cleanup-delay and independent-clock corrections, logging
-and connection-status semantics, and a safe on-device test plan, see
-[runtime maintenance and verification](doc/RuntimeMaintenance.md). These changes
-are retained in version 2.0.0 alongside the modern interface. Publishing a
-release does not automatically update an installed Pi.
+**If your installer supports verified Enhanced archives**, follow the
+[managed upgrade guide](doc/TransactionalUpgrades.md). The
+[release notes](https://github.com/jakubgt/teslausb-enhanced/releases/tag/v2.1.1)
+link to the pinned source archive and give its SHA-256 separately from the
+image checksum.
+
+The first sync after upgrading may resend retained clips. Rclone reads back
+archived data for verification, which uses bandwidth and can incur provider
+charges. See [archive reliability](doc/ArchiveReliability.md) and
+[runtime maintenance](doc/RuntimeMaintenance.md).
 
 - Do **not** perform an in-place Bookworm-to-Trixie or 32-bit-to-64-bit OS
   upgrade. Back up the private configuration and keys, flash a clean arm64
@@ -322,9 +328,8 @@ Before publication, the release pipeline checks:
 
 Each release's matching assets include `.image-metadata.json` build provenance
 and a `.packages.tsv` installed-package manifest. The build also verifies the
-bundled FFmpeg tools and JPEG encoder used by recording thumbnails. Build
-provenance and hardware acceptance are separate: image contents, package
-versions, and asset digests are recorded for the exact published build.
+bundled FFmpeg tools and JPEG encoder used by recording thumbnails. The build records
+image contents, package versions and asset digests for the exact published image.
 
 Debian and Raspberry Pi package repositories are not snapshot-pinned, so the
 recorded build is
