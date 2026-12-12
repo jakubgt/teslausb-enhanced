@@ -123,11 +123,12 @@ class GuardTest(unittest.TestCase):
         script += """
 log_progress() { :; }
 wipefs() { [ "$signature" != error ] || return 1; echo "$signature"; }
-lsblk() { [ "$devices" != error ] || return 1; echo "$devices"; }
-signature=$1 devices=$2 TESLAUSB_TRANSACTIONAL_UPGRADE=$3
+lsblk() { [ "$fixture_devices" != error ] || return 1; echo "$fixture_devices"; }
+signature=$1 fixture_devices=$2 TESLAUSB_TRANSACTIONAL_UPGRADE=$3
 require_blank_external_disk fixture
 """
-        self.assertEqual(self.shell(script, "", "disk ", "0").returncode, 0)
+        blank = self.shell(script, "", "disk ", "0")
+        self.assertEqual(blank.returncode, 0, blank.stderr)
         for args in (("xfs", "disk", "0"), ("", "disk\npart", "0"),
                      ("", "disk /mounted", "0"), ("error", "disk", "0"),
                      ("", "error", "0"), ("", "disk", "1")):
