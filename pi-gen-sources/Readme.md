@@ -1,4 +1,4 @@
-### Downloading a verified TeslaUSB image — version 2.1.0
+### Downloading a verified TeslaUSB image — version 2.1.1
 
 Image releases include an arm64 Raspberry Pi OS Lite (Debian Trixie) `.img.xz`
 for Raspberry Pi Zero 2 W, its SHA-256 file, a machine-readable provenance
