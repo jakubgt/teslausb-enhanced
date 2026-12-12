@@ -80,16 +80,23 @@ async function run() {
       assert.equal(countStatusRequests(), beforeIdle + 2, `${statusPanel} continues polling after returning from ${idlePanel}`);
     }
     console.log('Status refresh resumes after spending more than 30 seconds in Tools or Logs.');
-    await page.getByRole('tab', {name: 'Archive', exact: true}).click();
+    // The polling check ends on Archive with its last request settled. Clicking
+    // the tab again would start a request for the old fixture and refresh()
+    // would join it instead of fetching the next archive state.
+    assert.equal(await page.getByRole('tab', {name: 'Archive', exact: true, selected: true}).count(), 1);
+    const refreshArchive = async next => {
+      const before = countStatusRequests();
+      archive = next;
+      await page.evaluate(() => window.active.refresh());
+      assert.equal(countStatusRequests(), before + 1, 'Each archive state gets a fresh status request');
+    };
     assert.equal(await page.getByText('Transferring 2 of 5 files').count(), 1);
     assert.equal(await page.getByRole('button', {name: 'Sync now'}).isDisabled(), true);
-    archive = {schema_version: 1, configured: true, last_result: 'running', pending_files: 0, transferred_files: 0};
-    await page.evaluate(() => window.active.refresh());
+    await refreshArchive({schema_version: 1, configured: true, last_result: 'running', pending_files: 0, transferred_files: 0});
     await page.getByText('Preparing archive transfer…').waitFor();
     assert.equal(await page.getByRole('progressbar').getAttribute('value'), null);
-    archive = {schema_version: 1, configured: false, last_result: 'idle'};
     driveState = 'no';
-    await page.evaluate(() => window.active.refresh());
+    await refreshArchive({schema_version: 1, configured: false, last_result: 'idle'});
     await page.getByText('No archive destination configured').waitFor();
     assert.equal(await page.getByRole('progressbar').count(), 0);
     assert.equal(await page.getByRole('button', {name: 'Sync now'}).isDisabled(), true);

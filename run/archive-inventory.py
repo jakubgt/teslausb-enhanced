@@ -1,8 +1,8 @@
 #!/usr/bin/python3
 """Inventory snapshot links and retain evidence for verified camera cleanup.
 
-The legacy path list can suppress duplicate transfers. It never authorizes
-deletion. Only successful, fully verified archive batches populate the separate
+Only destination-bound history can suppress duplicate transfers. The path list
+never authorizes deletion. Only fully verified archive batches populate the separate
 digest history. Never scan or open the live camera until the caller has
 disconnected USB and mounted it for maintenance.
 """
@@ -20,6 +20,13 @@ import time
 INDEX = Path("/mutable/TeslaCam")
 PREVIOUS = Path("/mutable/sentry_files_archived")
 VERIFIED = Path("/mutable/teslausb/archive-verified.tsv")
+DESTINATION = VERIFIED.with_name("archive-destination.sha256")
+TARGET_FIELDS = {
+    "cifs": ("ARCHIVE_SERVER", "SHARE_NAME", "SHARE_USER"),
+    "nfs": ("ARCHIVE_SERVER", "SHARE_NAME"),
+    "rsync": ("RSYNC_SERVER", "RSYNC_USER", "RSYNC_PATH"),
+    "rclone": ("RCLONE_DRIVE", "RCLONE_PATH"),
+}
 GROUPS = ("SavedClips", "SentryClips", "TeslaTrackMode", "RecentClips")
 RESERVE = 20_000_000_000
 MAX_FILE = 32 * 1024 * 1024
@@ -53,13 +60,21 @@ def read_lines(path, optional=False):
     return data.decode("utf-8").split("\n")[:-1]
 
 
-def write_lines(path, lines):
+def sync_directory(path):
+    directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def write_lines(path, lines, *, force=False):
     data = "".join(line + "\n" for line in lines).encode("utf-8")
     if len(data) > MAX_FILE:
         raise ValueError("oversized archive list")
     if path.is_symlink() or path.parent.resolve(strict=True) != path.parent:
         raise ValueError("unsafe archive state path")
-    if path.exists() and path.read_bytes() == data:
+    if not force and path.exists() and path.read_bytes() == data:
         return
     fd, temp = tempfile.mkstemp(dir=path.parent)
     try:
@@ -68,13 +83,43 @@ def write_lines(path, lines):
             output.flush()
             os.fsync(output.fileno())
         os.replace(temp, path)
-        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        sync_directory(path.parent)
     finally:
         Path(temp).unlink(missing_ok=True)
+
+
+def destination_id():
+    # Only include the configured target, never passwords or command flags.
+    # NUL cannot occur in an environment value, even in a path with spaces.
+    system = os.environ.get("ARCHIVE_SYSTEM")
+    fields = TARGET_FIELDS.get(system)
+    if not fields:
+        return None
+    values = [os.environ.get(field, "") for field in fields]
+    if not all(value.strip() for value in values):
+        return None
+    if system == "cifs":
+        values.append(os.environ.get("SHARE_DOMAIN", ""))
+    return hashlib.sha256(b"\0".join(map(os.fsencode, [system, *values]))).hexdigest()
+
+
+def bound_to(target):
+    return target is not None and read_lines(DESTINATION, optional=True) == [target]
+
+
+def bind_history(work):
+    target = destination_id()
+    if not bound_to(target):
+        # The archive loop serializes transfers. Invalidate first and publish
+        # the new binding last. Force both resets through directory fsync even
+        # after a previous attempt stopped between rename and fsync.
+        DESTINATION.parent.mkdir(exist_ok=True)
+        write_lines(DESTINATION, [], force=True)
+        write_lines(PREVIOUS, [], force=True)
+        write_lines(VERIFIED, [], force=True)
+        if target is not None:
+            write_lines(DESTINATION, [target])
+    write_lines(work / "destination", [target] if target else [])
 
 
 def scan_links(root, prefix=""):
@@ -103,6 +148,7 @@ def prepare(work, enabled):
             if not stat.S_ISDIR(entry.stat(follow_symlinks=False).st_mode):
                 raise ValueError("invalid snapshot group")
             current.update(scan_links(entry.path, entry.name + "/"))
+    bind_history(work)
     previous = current.intersection(read_lines(PREVIOUS, optional=True))
     write_lines(work / "current", sorted(current))
     write_lines(work / "previous", sorted(previous))
@@ -122,6 +168,9 @@ def manifest(path, optional=False):
 
 
 def complete(work):
+    target = destination_id()
+    if not bound_to(target) or read_lines(work / "destination") != [target]:
+        raise ValueError("unconfirmed archive destination")
     current = set(read_lines(work / "current"))
     previous = set(read_lines(work / "previous"))
     requested = read_lines(work / "sentry_files")
@@ -170,7 +219,8 @@ def identity(info):
 
 
 def cleanup(root):
-    if free_bytes(root) >= RESERVE:
+    target = destination_id()
+    if not bound_to(target) or free_bytes(root) >= RESERVE:
         return
     device = root.stat().st_dev
     candidates = []
@@ -209,6 +259,8 @@ def cleanup(root):
             break
         if path.resolve(strict=True) != path or identity(path.lstat()) != expected:
             raise ValueError("camera file changed during cleanup")
+        if not bound_to(target):
+            raise ValueError("archive destination changed during cleanup")
         path.unlink()
 
 

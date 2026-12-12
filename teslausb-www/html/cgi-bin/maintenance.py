@@ -31,6 +31,12 @@ SHARED_WARNING = (
 HEALTH_LOG_BYTES = 256 * 1024
 MAX_HEALTH_BYTES = 65536
 MAX_HEALTH_ENTRIES = 4096
+# Keep in sync with manage_free_space.sh. Legacy inventories are relative
+# to TeslaCam, current ones to the volume root. Ignore incomplete final lines.
+TOC_PREFIX_BYTES = 4096
+TOC_VIDEO = re.compile(
+    rb"^[1-9][0-9]* (?:TeslaCam/)?(?:RecentClips|SavedClips|SentryClips|TeslaTrackMode)/"
+    rb"(?:[^/\n]+/)?[^/\n]+\.[mM][pP]4\n", re.MULTILINE)
 RECOVERY_NOTE = "Shared reflink extents may be counted more than once; this is not reclaimable space."
 LOGS = {
     "diagnostics": ("/tmp/diagnostics.txt", "diagnostics.txt"),
@@ -543,6 +549,20 @@ class HealthReader(LogReader):
             raise LogUnavailable()
         return info
 
+    def toc_has_recording(self, fd, toc):
+        # Only inspect the previously checked inventory, never the image or
+        # any filename in it. A metadata-only TOC is not recording evidence.
+        file_fd = os.open("snap.bin.toc", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        try:
+            if os.fstat(file_fd) != toc:
+                raise LogUnavailable()
+            data = os.read(file_fd, TOC_PREFIX_BYTES)
+            if len(data) != min(toc.st_size, TOC_PREFIX_BYTES):
+                raise LogUnavailable()
+            return TOC_VIDEO.search(data) is not None
+        finally:
+            os.close(file_fd)
+
     def small_file(self, fd, name, limit):
         file_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
         try:
@@ -598,8 +618,8 @@ def completed_snapshots(reader):
                     toc = reader.regular_info(child, "snap.bin.toc")
                 except FileNotFoundError:
                     continue  # An in-progress .toc_ is not completion evidence.
-                if toc.st_size == 0:
-                    continue  # Retention also requires a nonempty inventory.
+                if toc.st_size == 0 or not reader.toc_has_recording(child, toc):
+                    continue
                 count += 1
                 if newest is None or entry.name > newest["name"]:
                     newest = {"name": entry.name, "completed_at_utc": utc_timestamp(toc.st_mtime),

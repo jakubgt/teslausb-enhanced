@@ -26,6 +26,15 @@ def split_response(raw):
 
 
 class HealthTests(unittest.TestCase):
+    def test_inventory_requires_a_complete_nonzero_video_row(self):
+        for path in [b"TeslaCam/RecentClips/front.mp4", b"SentryClips/event/front.MP4",
+                     b"TeslaCam/SavedClips/event/front.mp4", b"TeslaTrackMode/lap.mp4"]:
+            self.assertIsNotNone(maintenance.TOC_VIDEO.search(b"0 .metadata_never_index\n16 " + path + b"\n"))
+        for row in [b"0 .metadata_never_index\n", b"40 TeslaCam/SavedClips/event/event.json\n",
+                    b"0 TeslaCam/RecentClips/empty.mp4\n", b"16 TeslaCam/RecentClips/cut.mp4",
+                    b"87 TeslaCam/EncryptedClips/private.mp4\n"]:
+            self.assertIsNone(maintenance.TOC_VIDEO.search(row))
+
     def test_privileged_dispatcher_has_only_exact_fixed_health_action(self):
         dispatcher = (CGI_DIR.parents[1] / "teslausb-web-sudo").read_text(encoding="utf-8")
         policy = (CGI_DIR.parents[1] / "teslausb-web-sudoers").read_text(encoding="utf-8")
@@ -152,7 +161,8 @@ class HealthReaderTests(unittest.TestCase):
         directory = self.root / "backingfiles/snapshots" / name
         directory.mkdir(mode=0o700)
         self.save(f"backingfiles/snapshots/{name}/snap.bin")
-        toc = self.save(f"backingfiles/snapshots/{name}/snap.bin.toc" + ("" if completed else "_"))
+        toc = self.save(f"backingfiles/snapshots/{name}/snap.bin.toc" + ("" if completed else "_"),
+                        b"16 TeslaCam/RecentClips/2026-11-14_12-00-00-front.mp4\n")
         os.utime(toc, (1788782400, 1788782400))
         (directory / "mnt").symlink_to("/must-not-open-or-mount")
         return directory
@@ -160,8 +170,10 @@ class HealthReaderTests(unittest.TestCase):
     def test_finalized_toc_only_counts_complete_snapshot_without_opening_image(self):
         self.snapshot("snap-000002")
         self.snapshot("snap-000003", completed=False)
-        with patch.object(self.reader, "small_file", side_effect=AssertionError("No content read permitted")):
+        with patch.object(maintenance.os, "open", wraps=os.open) as opened:
             value = maintenance.completed_snapshots(self.reader)
+        self.assertNotIn("snap.bin", [call.args[0] for call in opened.call_args_list])
+        self.assertNotIn("mnt", [call.args[0] for call in opened.call_args_list])
         self.assertEqual(value["completed_count"], 1)
         self.assertEqual(value["last_completed"], {"name": "snap-000002", "time_source": "toc_mtime",
                                                  "completed_at_utc": maintenance.utc_timestamp(1788782400)})
@@ -172,13 +184,23 @@ class HealthReaderTests(unittest.TestCase):
         os.utime(first / "snap.bin.toc", (1893456000, 1893456000))
         self.assertEqual(maintenance.completed_snapshots(self.reader)["last_completed"]["name"], "snap-000003")
 
-    def test_empty_inventory_does_not_replace_last_completed_snapshot(self):
+    def test_metadata_only_and_empty_inventory_do_not_replace_last_completed_snapshot(self):
         self.snapshot("snap-000002")
         directory = self.snapshot("snap-000003")
         (directory / "snap.bin.toc").write_bytes(b"")
+        directory = self.snapshot("snap-000004")
+        (directory / "snap.bin.toc").write_bytes(
+            b"0 .metadata_never_index\n24 TeslaCam/SavedClips/E/event.json\n0 TeslaCam/RecentClips/empty.mp4\n")
         result = maintenance.completed_snapshots(self.reader)
         self.assertEqual(result["completed_count"], 1)
         self.assertEqual(result["last_completed"]["name"], "snap-000002")
+
+    def test_inventory_prefix_bounded_and_legacy_paths_supported(self):
+        directory = self.snapshot("snap-000002")
+        (directory / "snap.bin.toc").write_bytes(b"4 SentryClips/E/front.MP4\n" + b"0 metadata\n" * 10000)
+        with patch.object(maintenance.os, "read", wraps=os.read) as read:
+            self.assertEqual(maintenance.completed_snapshots(self.reader)["completed_count"], 1)
+        self.assertEqual([call.args[1] for call in read.call_args_list], [4096])
 
     def test_snapshot_symlink_and_writable_metadata_fail_closed(self):
         directory = self.snapshot("snap-000002")

@@ -24,6 +24,7 @@ class CleanupTests(unittest.TestCase):
         self.camera = self.root / "camera"
         self.camera.mkdir()
         self.verified = self.root / "verified.tsv"
+        self.destination = self.root / "destination.sha256"
         self.index = self.root / "index"
         self.index.mkdir()
         self.previous = self.root / "previous.names"
@@ -31,17 +32,25 @@ class CleanupTests(unittest.TestCase):
         self.data = b"A" * 120000
         self.file = self.save(self.name)
         self.verified.write_text(self.row(self.name))
-        current = patch.multiple(inventory, VERIFIED=self.verified, INDEX=self.index, PREVIOUS=self.previous)
+        current = patch.multiple(inventory, VERIFIED=self.verified, INDEX=self.index,
+                                 PREVIOUS=self.previous, DESTINATION=self.destination)
         current.start()
         self.addCleanup(current.stop)
+        config = patch.dict(os.environ, ARCHIVE_SYSTEM="nfs", ARCHIVE_SERVER="nas", SHARE_NAME="/cam")
+        config.start()
+        self.addCleanup(config.stop)
+        self.destination.write_text(inventory.destination_id() + "\n")
         if os.name != "posix":
             # Windows does not implement root permissions. Never relax these
             # checks in the runtime. Windows fstat/lstat may also disagree
             # on creation times while the file is open on remote storage.
-            reader = patch.object(inventory, "read_lines",
-                                  side_effect=lambda path, optional=False: path.read_text().splitlines())
+            reader = patch.object(inventory, "read_lines", side_effect=lambda path, optional=False:
+                                  [] if optional and not path.exists() else path.read_text().splitlines())
             reader.start()
             self.addCleanup(reader.stop)
+            sync = patch.object(inventory, "sync_directory")
+            sync.start()
+            self.addCleanup(sync.stop)
             identity = patch.object(inventory, "identity", side_effect=lambda info: info.st_size)
             identity.start()
             self.addCleanup(identity.stop)
@@ -54,6 +63,101 @@ class CleanupTests(unittest.TestCase):
 
     def row(self, name):
         return f"{hashlib.sha256(self.data).hexdigest()}\t{len(self.data)}\t{name}\n"
+
+    def prepare_batch(self):
+        work = self.root / "work"
+        work.mkdir(exist_ok=True)
+        (self.index / "SavedClips").mkdir(exist_ok=True)
+        with patch.object(inventory, "scan_links", return_value=[self.name]):
+            inventory.prepare(work, ["SavedClips"])
+        return work
+
+    def test_destination_uses_backend_specific_fields_only(self):
+        config = dict(ARCHIVE_SERVER="nas", SHARE_NAME="/cam", SHARE_USER="driver",
+                      SHARE_DOMAIN="local", RSYNC_USER="driver", RSYNC_SERVER="nas",
+                      RSYNC_PATH="/cam", RCLONE_DRIVE="remote", RCLONE_PATH="/cam")
+        bindings = set()
+        for system, keys in (
+                ("cifs", ("ARCHIVE_SERVER", "SHARE_NAME", "SHARE_USER", "SHARE_DOMAIN")),
+                ("nfs", ("ARCHIVE_SERVER", "SHARE_NAME")),
+                ("rsync", ("RSYNC_USER", "RSYNC_SERVER", "RSYNC_PATH")),
+                ("rclone", ("RCLONE_DRIVE", "RCLONE_PATH"))):
+            with self.subTest(system=system), patch.dict(os.environ, ARCHIVE_SYSTEM=system, **config):
+                binding = inventory.destination_id()
+                self.assertRegex(binding, r"^[0-9a-f]{64}$")
+                bindings.add(binding)
+                for key in keys:
+                    with patch.dict(os.environ, {key: "other"}):
+                        self.assertNotEqual(binding, inventory.destination_id())
+                with patch.dict(os.environ, SHARE_PASSWORD="private", MUSIC_SHARE_NAME="music"):
+                    self.assertEqual(binding, inventory.destination_id())
+        self.assertEqual(len(bindings), 4)
+
+    def test_legacy_or_changed_destination_requires_fresh_transfer(self):
+        for scenario in ("unbound", "new share", "new backend"):
+            with self.subTest(scenario=scenario), patch.dict(os.environ):
+                self.previous.write_text(self.name + "\n")
+                self.verified.write_text(self.row(self.name))
+                self.destination.write_text(inventory.destination_id() + "\n")
+                if scenario == "unbound":
+                    self.destination.unlink()
+                elif scenario == "new share":
+                    os.environ["SHARE_NAME"] = "/other"
+                else:
+                    os.environ.update(ARCHIVE_SYSTEM="cifs", SHARE_USER="driver")
+                with patch.object(inventory, "free_bytes", return_value=0):
+                    inventory.cleanup(self.camera)
+                self.assertTrue(self.file.exists())
+                work = self.prepare_batch()
+                self.assertEqual((work / "sentry_files").read_text(), self.name + "\n")
+                self.assertEqual(self.verified.read_bytes(), b"")
+                (work / "pending.tsv").write_text(self.row(self.name))
+                inventory.complete(work)
+                self.assertEqual(self.verified.read_text(), self.row(self.name))
+                self.assertEqual((self.prepare_batch() / "sentry_files").read_bytes(), b"")
+
+    def test_missing_configuration_never_authorizes_cleanup_or_deduplication(self):
+        self.previous.write_text(self.name + "\n")
+        del os.environ["SHARE_NAME"]
+        with patch.object(inventory, "free_bytes", return_value=0):
+            inventory.cleanup(self.camera)
+        self.assertTrue(self.file.exists())
+        work = self.prepare_batch()
+        self.assertEqual((work / "sentry_files").read_text(), self.name + "\n")
+        (work / "pending.tsv").write_text(self.row(self.name))
+        with self.assertRaises(ValueError):
+            inventory.complete(work)
+        self.assertEqual(self.verified.read_bytes(), b"")
+        self.assertEqual(self.previous.read_bytes(), b"")
+
+    def test_changed_destination_rejects_in_flight_history(self):
+        work = self.prepare_batch()
+        (work / "pending.tsv").write_text(self.row(self.name))
+        os.environ["SHARE_NAME"] = "/new"
+        with self.assertRaises(ValueError):
+            inventory.complete(work)
+        self.destination.write_text(inventory.destination_id() + "\n")
+        with self.assertRaises(ValueError):
+            inventory.complete(work)
+
+    def test_interrupted_reset_does_not_rebind_old_verification(self):
+        self.previous.write_text(self.name + "\n")
+        write = inventory.write_lines
+
+        def interrupt(path, *args, **kwargs):
+            if path == self.verified:
+                raise OSError
+            write(path, *args, **kwargs)
+
+        with patch.dict(os.environ, SHARE_NAME="/other"), patch.object(inventory, "write_lines", interrupt):
+            with self.assertRaises(OSError):
+                self.prepare_batch()
+        self.assertEqual(self.verified.read_text(), self.row(self.name))
+        with patch.object(inventory, "free_bytes", return_value=0):
+            inventory.cleanup(self.camera)
+        self.assertTrue(self.file.exists())
+        self.assertEqual((self.prepare_batch() / "sentry_files").read_text(), self.name + "\n")
+        self.assertEqual(self.verified.read_bytes(), b"")
 
     def test_verified_only_and_space_rechecked_before_unlink(self):
         extra = self.save("SavedClips/E/other.mp4")

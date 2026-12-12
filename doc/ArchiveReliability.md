@@ -8,6 +8,8 @@ The source is fingerprinted before and after hashing and checked again immediate
 
 Cleanup considers only enabled recording categories and aims for 20 GB of free space on the camera drive. Each pass allows about 20 seconds for hash checks. A later cycle can continue the work if more space is needed.
 
+Transfer history is scoped to the configured destination. The first sync after upgrading or changing that destination can re-offer retained recordings, including files previously removed from the archive. Repointing the same remote name or changing server contents behind an unchanged configuration cannot be detected from the destination name alone.
+
 Current progress is written atomically to `/mutable/teslausb/archive-status.json` and exposed by `/api/v1/status`. It reports pending and transferred file/byte counts, timestamps, the latest result, and a short message. The dashboard shows an activity indicator while a transfer is running without confirmed totals. With no archive destination, Sync now is disabled.
 
 Advanced retry and transport bounds can be adjusted with `ARCHIVE_RETRY_ATTEMPTS_PER_RUN`, `ARCHIVE_RETRY_BASE_SECONDS`, `ARCHIVE_RETRY_MAX_SECONDS`, `ARCHIVE_RSYNC_TIMEOUT`, `RSYNC_SSH_CONNECT_TIMEOUT`, `RCLONE_CONNECT_TIMEOUT`, and `RCLONE_IO_TIMEOUT`. Defaults favor unattended recovery and refuse unbounded waits. Increase a timeout only when a known slow archive requires it.
