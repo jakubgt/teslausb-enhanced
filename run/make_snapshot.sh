@@ -232,11 +232,21 @@ function snapshot {
   done
   log "took snapshot"
 
-  # check whether this snapshot is actually different from the previous one
+  # Only a successful comparison establishes a duplicate. A read error must
+  # never turn a newly captured recording into a disposable snapshot.
   find "$newsnapmnt" -type f -printf '%s %P\n' > "${newsnapname}.toc_"
   log "comparing new snapshot with $oldname"
-  if [[ -z "$oldname" || ! -e "${oldname}.toc" ]] ||
-     diff "${oldname}.toc" "${newsnapname}.toc_" | grep -qe '^>'
+  local comparison=1
+  if [[ -n "$oldname" && -f "${oldname}.toc" && ! -L "${oldname}.toc" ]]
+  then
+    comparison=0
+    diff -q -- "${oldname}.toc" "${newsnapname}.toc_" > /dev/null || comparison=$?
+    if [ "$comparison" -gt 1 ]
+    then
+      log "Snapshot comparison failed (status $comparison); retaining the new copy"
+    fi
+  fi
+  if [ "$comparison" -ne 0 ]
   then
     ln -s "$newsnapmnt" "$newsnapdir/mnt"
     make_links_for_snapshot "$newsnapmnt" "$newsnapdir/mnt"

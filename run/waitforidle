@@ -1,83 +1,89 @@
 #!/bin/bash -eu
 
-PREVWRITTEN=-1
+# A quiet drive may have been idle since boot. Require a full quiet interval
+# from the same storage process, even if no initial write burst was observed.
+# Any positive count resets the window. Never infer idle from broken telemetry.
+function controllers_unbound () {
+  # libcomposite can be unloaded after disconnect, removing the configfs
+  # gadget directory. Missing configfs entries alone never establish idle.
+  local controller binding seen=false
+  for controller in /sys/class/udc/*
+  do
+    [ -d "$controller" ] || return 1
+    if ! binding=$(cat -- "$controller/function") || [ -n "$binding" ]
+    then
+      return 1
+    fi
+    seen=true
+  done
+  [ "$seen" = true ]
+}
 
-STATE=UNDETERMINED
+function sample_storage () {
+  local status=0 pid written started
+  pid=$(pgrep -x file-storage) || status=$?
+  if [ "$status" -eq 1 ] && [ -z "$pid" ]
+  then
+    # A missing process is conclusive only when USB is already disconnected.
+    if controllers_unbound
+    then
+      sample_token=disconnected
+      return 0
+    fi
+  fi
+  if [ "$status" -ne 0 ] || [[ ! "$pid" =~ ^[1-9][0-9]*$ ]] ||
+     ! started=$(awk '$2=="(file-storage)" {print $22}' "/proc/$pid/stat") ||
+     [[ ! "$started" =~ ^[0-9]+$ ]] ||
+     ! written=$(awk '$1=="write_bytes:" {print $2}' "/proc/$pid/io") ||
+     [[ ! "$written" =~ ^[0-9]+$ ]]
+  then
+    log "could not verify storage activity; deferring snapshot"
+    return 1
+  fi
+  sample_token="$pid:$started:$written"
+}
 
-COUNT=0
+# The caller takes storage and gadget locks between --sample and --verify.
+# Verification is a single sample with no sleep while locks are held.
+case "${1:-}" in
+  --verify)
+    [ "$#" -eq 2 ] || exit 64
+    sample_storage || exit 1
+    [ "$sample_token" = "$2" ] || exit 1
+    exit 0
+    ;;
+  '' | --sample) ;;
+  *) exit 64 ;;
+esac
 
-BURSTSIZE=0
-
-log "waiting up to 90 seconds for idle interval"
+previous=
+quiet=0
+log "waiting up to 90 seconds for idle interval" >&2
 for _ in {1..90}
 do
   sleep 1
-  PROC=$(pgrep -x file-storage || true)
-  if [ -z "$PROC" ]
+  sample_storage || exit 1
+  if [ "$sample_token" = disconnected ]
   then
-    log "mass storage process not active, OK to write"
+    log "mass storage is disconnected" >&2
+    if [ "${1:-}" = --sample ]; then printf '%s\n' "$sample_token"; fi
     exit 0
   fi
-  WRITTEN=$(grep ^write_bytes "/proc/$PROC/io" | awk '{print $2}')
-  if (( PREVWRITTEN == -1 ))
+  if [ "$sample_token" = "$previous" ]
   then
-    # we don't have a previous measurement yet
-    PREVWRITTEN=$WRITTEN
-    continue
+    quiet=$((quiet + 1))
+    if [ "$quiet" -ge 5 ]
+    then
+      log "no writes seen in the last 5 seconds" >&2
+      if [ "${1:-}" = --sample ]; then printf '%s\n' "$sample_token"; fi
+      exit 0
+    fi
+  else
+    quiet=0
   fi
-  DELTA=$((WRITTEN-PREVWRITTEN))
-  PREVWRITTEN=$WRITTEN
-
-  case $STATE in
-    UNDETERMINED)
-      if (( DELTA > 500000 ))
-      then
-        log "write in progress"
-        STATE=WRITING
-        BURSTSIZE=$DELTA
-      else
-        #log "waiting for first write"
-        true
-      fi
-      ;;
-    WRITING)
-      if (( DELTA < 500000 ))
-      then
-        # transition to the "not writing" state
-        log "no longer writing, wrote $BURSTSIZE"
-        BURSTSIZE=0
-        STATE=IDLE
-        COUNT=0
-      else
-        #log "still writing"
-        BURSTSIZE=$((BURSTSIZE+DELTA))
-      fi
-      ;;
-
-    IDLE)
-      # not writing
-      if (( DELTA > 500000 ))
-      then
-        # apparently we're still/again writing
-        log "going back to writing state"
-        BURSTSIZE=$DELTA
-        STATE=WRITING
-        COUNT=0
-      else
-        COUNT=$((COUNT+1))
-        if (( COUNT > 5 ))
-        then
-          log "no writes seen in the last 5 seconds"
-          exit 0
-        else
-          #log "still not writing"
-          true
-        fi
-      fi
-      ;;
-  esac
+  previous="$sample_token"
 done
 
-log "couldn't determine idle interval"
+log "couldn't determine idle interval" >&2
 exit 1
 

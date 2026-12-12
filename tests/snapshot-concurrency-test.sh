@@ -51,6 +51,23 @@ cat > "$TEST_TMP/bin/clear-policy" <<'HELPER'
 #!/bin/bash -eu
 exit 1
 HELPER
+cat > "$TEST_TMP/bin/idle" <<'HELPER'
+#!/bin/bash -eu
+declare -F log > /dev/null
+if [ "$1" = --sample ]
+then
+  printf '42:43:12345\n'
+  exit 0
+fi
+[ "$*" = '--verify 42:43:12345' ]
+[ "${TESLAUSB_GADGET_LOCK_HELD:-}" = 1 ]
+if flock -n "$SNAPSHOTS_ROOT" true || flock -n "$TEST_TMP/run/gadget-operation.lock" true
+then
+  exit 1
+fi
+touch "$TEST_TMP/checked-under-lock"
+[ "${FAKE_ACTIVITY_CHANGE:-0}" = 0 ]
+HELPER
 chmod +x "$TEST_TMP/bin/"*
 
 export TESLAUSB_GUARDED_SNAPSHOT_TEST_OVERRIDES=1
@@ -130,11 +147,19 @@ TESLAUSB_SNAPSHOT_LOCK_FD="$wrong" expect_status 64 bash "$raw" nofsck
 exec {wrong}<&-
 [ ! -s "$CALLS" ]
 
+# A busy host must never be disconnected, even if both locks are available.
+TESLAUSB_IDLE_HELPER=/bin/false expect_status 99 bash "$guarded" --require-idle --connect-after-copy nofsck
+TESLAUSB_IDLE_HELPER="$TEST_TMP/bin/idle" FAKE_ACTIVITY_CHANGE=1 \
+  expect_status 99 bash "$guarded" --require-idle --connect-after-copy nofsck
+[ -e "$TEST_TMP/checked-under-lock" ]
+[ ! -s "$CALLS" ]
+[ -s "$TEST_TMP/UDC" ]
+
 # Direct callers acquire their own lock; a guard passes its actual descriptor
 # through to the raw helper without deadlock. Reconnect precedes processing.
 mkdir -p "$SNAPSHOT_MOUNT_ROOT/snap-000000/TeslaCam/RecentClips"
 printf 'test clip\n' > "$SNAPSHOT_MOUNT_ROOT/snap-000000/TeslaCam/RecentClips/2026-09-04_12-00-00-front.mp4"
-timeout 5 bash "$guarded" --connect-after-copy nofsck
+TESLAUSB_IDLE_HELPER="$TEST_TMP/bin/idle" timeout 5 bash "$guarded" --require-idle --connect-after-copy nofsck
 [ "$(<"$CALLS")" = $'disable\nmount-live\nunmount-live\nreflink\nenable\nprocess-snapshot' ]
 [ -s "$SNAPSHOTS_ROOT/snap-000000/snap.bin.toc" ]
 [ -L "$MUTABLE_TESLACAM/RecentClips/2026-09-04/2026-09-04_12-00-00-front.mp4" ]
@@ -193,5 +218,17 @@ then
   echo 'release unnecessarily resolved unrelated or encrypted links' >&2
   exit 1
 fi
+
+# Failure to read an older inventory is not evidence the new copy is redundant.
+mkdir -p "$SNAPSHOT_MOUNT_ROOT/snap-000000/TeslaCam/RecentClips"
+timeout 5 bash "$raw" nofsck
+# shellcheck disable=SC2317,SC2329
+function diff { return 2; }
+export -f diff
+: > "$CALLS"
+timeout 5 bash "$raw" nofsck
+[ -f "$SNAPSHOTS_ROOT/snap-000001/snap.bin.toc" ]
+grep -q 'Snapshot comparison failed' "$LOG_FILE"
+if grep -q 'release-snapshot' "$CALLS"; then exit 1; fi
 
 echo 'snapshot concurrency and USB ordering tests passed'

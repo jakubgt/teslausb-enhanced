@@ -24,7 +24,12 @@
   <div id="notice" class="notice" role="status" aria-live="polite" hidden><span></span><button type="button" id="notice-action" hidden></button><button type="button" id="notice-dismiss" aria-label="Dismiss message">×</button></div>
   <section id="recordings-page" aria-labelledby="recordings-heading">
    <div class="page-heading"><div><h1 id="recordings-heading">Recordings</h1><p>Latest available footage from your snapshot library.</p></div><button type="button" id="refresh-recordings">Refresh</button></div>
-   <div class="freshness" aria-label="Recording freshness"><span>Newest recording <strong id="fresh-recording">Not checked</strong></span><span>Completed snapshot <strong id="fresh-snapshot">Not checked</strong></span><span>List refreshed <strong id="fresh-refresh">Not checked</strong></span></div>
+   <div class="freshness" aria-label="Recording freshness">
+    <span>Camera drive <strong id="recording-health">Checking activity…</strong></span>
+    <span>Newest listed recording <strong id="fresh-recording">Not checked</strong></span>
+    <span>Completed snapshot <strong id="fresh-snapshot">Not checked</strong></span>
+    <span>List refreshed <strong id="fresh-refresh">Not checked</strong></span>
+   </div>
    <div id="library-state" class="status-line" role="status" aria-live="polite">Loading the newest date with recordings…</div>
    <div id="recording-alert" class="alert" role="alert" hidden></div>
    <div id="player"></div>

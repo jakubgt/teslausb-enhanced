@@ -8,6 +8,8 @@ trap 'rm -rf -- "$test_dir"' EXIT
 # a USB host, or changes to the running machine's gadget.
 eval "$(sed -n '/^function read_drive_status {$/,/^}$/p' \
   "$repo_root/teslausb-www/html/cgi-bin/status.sh")"
+eval "$(sed -n '/^function verify_web_export () {$/,/^}$/p' \
+  "$repo_root/run/enable_gadget.sh")"
 gadget="$test_dir/gadget"
 udc_class="$test_dir/udc"
 drives_active=
@@ -66,4 +68,21 @@ check_status yes prepared configured
 
 printf '%s\n' ../test-controller > "$gadget/UDC"
 check_status yes unknown unknown
+
+# A successful Connect verifies local drives, not vehicle attachment.
+images="$test_dir/images"
+mkdir -p "$images"
+touch "$images/cam_disk.bin"
+ln -s "$gadget/functions/mass_storage.0" "$gadget/configs/c.1/mass_storage.0"
+printf '%s\n' "$images/cam_disk.bin" > "$gadget/functions/mass_storage.0/lun.0/file"
+if verify_web_export "$gadget" "$udc_class" "$images"; then exit 1; fi
+printf '%s\n' test-controller > "$gadget/UDC"
+verify_web_export "$gadget" "$udc_class" "$images"
+touch "$images/music_disk.bin"
+if verify_web_export "$gadget" "$udc_class" "$images" 2>/dev/null; then exit 1; fi
+mkdir "$gadget/functions/mass_storage.0/lun.1"
+printf '%s\n' "$images/music_disk.bin" > "$gadget/functions/mass_storage.0/lun.1/file"
+verify_web_export "$gadget" "$udc_class" "$images"
+: > "$gadget/functions/mass_storage.0/lun.0/file"
+if verify_web_export "$gadget" "$udc_class" "$images"; then exit 1; fi
 printf 'gadget status tests passed\n'

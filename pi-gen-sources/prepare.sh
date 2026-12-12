@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-readonly OFFICIAL_PI_GEN_COMMIT=ca8aeed0ae300c2a89f55ce9617d5f96a27e99e5
+readonly OFFICIAL_PI_GEN_COMMIT=ac7da68984dee90bee0e581a3dd2af067ec824bd
 
 SRC=$(dirname "$(readlink -f "$0")")
 DEST=$(readlink -f .)

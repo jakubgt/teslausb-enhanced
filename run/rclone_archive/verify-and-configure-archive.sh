@@ -9,6 +9,11 @@ function log_progress () {
   echo "verify-and-configure-archive: $1"
 }
 
+candidate_dir=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+readonly candidate_dir
+# shellcheck source=setup/pi/envsetup.sh
+source "$candidate_dir/envsetup.sh"
+
 function verify_configuration () {
     log_progress "Verifying rclone configuration..."
     if ! [ -e "/root/.config/rclone/rclone.conf" ]
@@ -17,7 +22,7 @@ function verify_configuration () {
         exit 1
     fi
 
-    if ! /root/bin/archive-is-reachable.sh "$RCLONE_DRIVE:$RCLONE_PATH" "${RCLONE_FLAGS[@]}"
+    if ! "$candidate_dir/archive-is-reachable.sh" "$RCLONE_DRIVE:$RCLONE_PATH" "${RCLONE_FLAGS[@]}"
     then
         log_progress "STOP: rclone destination check failed. Check network access, the configured remote/path, and credentials."
         exit 1

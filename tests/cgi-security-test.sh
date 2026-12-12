@@ -116,6 +116,8 @@ assert_contains 'the v1 capability endpoint is available' "$response" 'Status: 2
 assert_contains 'v1 responses advertise their version' "$response" 'X-TeslaUSB-API-Version: 1'
 assert_contains 'the capability document requires POST mutations' "$response" '"mutations": "POST"'
 assert_contains 'the capability document advertises manual gadget repair' "$response" '"drives/repair"'
+assert_contains 'the capability document advertises USB connection' "$response" '"drives/connect"'
+assert_contains 'the capability document advertises USB disconnection' "$response" '"drives/disconnect"'
 assert_contains 'the capability document advertises recording Trash' "$response" '"trash": "/api/v1/trash"'
 assert_contains 'the capability document advertises preview requests' "$response" '"recording_previews": "/api/v1/recordings/preview"'
 assert_contains 'the capability document advertises thumbnail requests' "$response" '"recording_thumbnails": "/api/v1/recordings/thumbnail"'
@@ -449,6 +451,62 @@ chmod +x "$test_dir/fake-sudo/sudo"
 response="$(PATH="$test_dir/fake-sudo:$PATH" run_api POST '/api/v1/actions/drives/repair')"
 assert_contains 'manual gadget repair accepts a protected POST request' "$response" 'Status: 200 OK'
 assert_contains 'manual gadget repair returns a structured success' "$response" '"ok":true'
+
+# No real gadget, status file, sudo action, or sync marker is touched.
+mkdir -p "$test_dir/intent"
+cat > "$test_dir/intent/sudo" <<'USB_SUDO'
+#!/bin/sh
+printf '%s\n' "$*" > "$USB_FIXTURE_LOG"
+exit "${USB_FIXTURE_RESULT:-0}"
+USB_SUDO
+cat > "$test_dir/intent/touch" <<'SYNC_TOUCH'
+#!/bin/sh
+printf '%s\n' "$*" > "$SYNC_FIXTURE_LOG"
+SYNC_TOUCH
+cat > "$test_dir/intent/stat" <<'STATUS_STAT'
+#!/bin/sh
+case "$1" in
+  --format=%u) echo 0 ;;
+  --format=%a) echo 644 ;;
+  --format=%s) echo 512 ;;
+  *) exit 1 ;;
+esac
+STATUS_STAT
+chmod +x "$test_dir/intent/"*
+export USB_FIXTURE_LOG="$test_dir/usb-request" SYNC_FIXTURE_LOG="$test_dir/sync-request"
+for action in connect disconnect
+do
+  if [[ "$action" == connect ]]; then expected=gadget-enable; else expected=gadget-disable; fi
+  response="$(PATH="$test_dir/intent:$PATH" run_api GET "/api/v1/actions/drives/$action")"
+  assert_contains "USB $action rejects GET" "$response" 'Status: 405 Method Not Allowed'
+  response="$(PATH="$test_dir/intent:$PATH" HTTP_SEC_FETCH_SITE=cross-site run_api POST "/api/v1/actions/drives/$action")"
+  assert_contains "USB $action rejects cross-site requests" "$response" 'Status: 403 Forbidden'
+  response="$(PATH="$test_dir/intent:$PATH" run_api POST "/api/v1/actions/drives/$action" 'other=state')"
+  assert_contains "USB $action rejects query arguments" "$response" 'Status: 400 Bad Request'
+  response="$(PATH="$test_dir/intent:$PATH" run_api POST "/api/v1/actions/drives/$action")"
+  assert_contains "USB $action accepts a protected POST" "$response" 'Status: 200 OK'
+  assert_file_content "USB $action uses only its fixed desired state" "$USB_FIXTURE_LOG" "-n /usr/local/sbin/teslausb-web-sudo $expected"
+  response="$(PATH="$test_dir/intent:$PATH" USB_FIXTURE_RESULT=75 run_api POST "/api/v1/actions/drives/$action")"
+  assert_contains "USB $action reports a busy lock" "$response" 'Status: 409 Conflict'
+done
+
+for configured in false true legacy
+do
+  flag=
+  if [[ "$configured" != legacy ]]; then flag="\"configured\": $configured,"; fi
+  printf '{"schema_version": 1, %s "last_result":"idle","pending_files":0,"pending_bytes":0,"transferred_files":0,"transferred_bytes":0,"message":""}\n' "$flag" > "$test_dir/archive-status.json"
+  response="$(PATH="$test_dir/intent:$PATH" ARCHIVE_STATUS_FILE="$test_dir/archive-status.json" run_api POST /api/v1/actions/sync)"
+  if [[ "$configured" == false ]]
+  then
+    assert_contains 'unconfigured archive rejects manual sync' "$response" 'Status: 409 Conflict'
+    assert_contains 'manual sync explains how to enable archiving' "$response" 'No archive destination is configured'
+    if [[ -e "$SYNC_FIXTURE_LOG" ]]; then fail 'unconfigured sync contacted the marker'; fi
+  else
+    assert_contains "archive sync accepts $configured status" "$response" 'Status: 202 Accepted'
+    assert_file_content "archive sync ($configured) uses only the fixed marker" "$SYNC_FIXTURE_LOG" '/tmp/archive_is_unreachable'
+    rm -f -- "$SYNC_FIXTURE_LOG"
+  fi
+done
 
 response="$(GATEWAY_INTERFACE=CGI/1.1 HTTP_HOST=teslausb.local \
   REQUEST_METHOD=GET PATH_INFO=/api/v1/speed-test QUERY_STRING=31 \

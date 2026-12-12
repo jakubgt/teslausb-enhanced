@@ -41,9 +41,6 @@ function snapshot_completion_status {
   then
     return 2
   fi
-  # An empty listing may represent an empty image, but it does not establish
-  # a completed recording copy. Retain it without superseding the last
-  # nonempty completed snapshot.
   marker_info=$(stat --format='%u:%h:%a' -- "$snapshot_dir/$marker") || return 2
   IFS=: read -r owner links mode <<< "$marker_info"
   if [ "$owner" != "$EUID" ] || [ "$links" != 1 ] ||
@@ -51,7 +48,22 @@ function snapshot_completion_status {
   then
     return 2
   fi
-  return 0
+  # Setup leaves .metadata_never_index even on a blank drive. Only a complete
+  # line for a nonempty video may supersede the last recording snapshot.
+  # Legacy TOCs start at TeslaCam/ instead of the volume root. As in the
+  # health reader, inspect at most one 4 KiB prefix, never the image. The
+  # sentinel prevents an unterminated or cut-off line from matching.
+  local prefix entry
+  local video='^[1-9][0-9]* (TeslaCam/)?(RecentClips|SavedClips|SentryClips|TeslaTrackMode)/([^/]+/)?[^/]+\.[mM][pP]4$'
+  prefix=$(head -c 4096 -- "$snapshot_dir/$marker" && printf .) || return 2
+  while IFS= read -r entry
+  do
+    if [[ "$entry" =~ $video ]]
+    then
+      return 0
+    fi
+  done <<< "$prefix"
+  return 2
 }
 
 function manage_free_space {

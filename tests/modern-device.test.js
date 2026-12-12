@@ -13,6 +13,19 @@ async function run() {
   assert.equal(archiveDeviceView({}).available, false);
   assert.equal(archiveDeviceView({archive_status: {available: false}}).available, false);
   assert.equal(archiveDeviceView({archive_status: {schema_version: 2}}).available, false);
+  assert.equal(archiveDeviceView({archive_status: {schema_version: 1, configured: false, last_result: 'running'}}).state, 'unconfigured');
+  const preparing = archiveDeviceView({archive_status: {schema_version: 1, configured: true, last_result: 'running', pending_files: 0, transferred_files: 0}});
+  assert.match(preparing.summary, /Preparing/);
+  assert.equal(preparing.max, 0);
+  const recording = {available: true, state: 'recent', service: 'active', last_write_utc: '2026-12-12T10:00:00Z', write_age_seconds: 5};
+  assert.equal(device.recordingHealthView({recording}).summary, 'Recent writes');
+  assert.equal(device.recordingHealthView({recording: {...recording, state: 'quiet'}}).summary, 'No recent writes');
+  for (const record of [null, {...recording, available: false}, {...recording, last_write_utc: 'bad'}, {...recording, write_age_seconds: -8}]) {
+    assert.equal(device.recordingHealthView({recording: record}).summary, 'Write activity unknown');
+  }
+  const stopped = device.recordingHealthView({recording: {...recording, service: 'failed', snapshot_deferred: true}, storage: {backing: {below_cleanup_reserve: true}}});
+  assert.equal(stopped.summary, 'Service failed');
+  assert.equal(stopped.alerts.length, 3);
   const running = archiveDeviceView({archive_status: {schema_version: 1, last_result: 'running', transferred_files: '3', pending_files: '2', transferred_bytes: 600, pending_bytes: 400}});
   assert.equal(running.summary, 'Transferring 3 of 5 files');
   assert.equal(running.value, 600); assert.equal(running.max, 1000);

@@ -19,6 +19,15 @@ if [[ -v RCLONE_FLAGS ]]
 then
   flags+=("${RCLONE_FLAGS[@]}")
 fi
+for flag in "${flags[@]}" "--dry-run=${RCLONE_DRY_RUN:-false}"
+do
+  case "$flag" in
+    --dry-run=false|--dry-run=0) ;;
+    --dry-run|--dry-run=*|-n|-n=*)
+      printf 'Dry runs cannot complete an archive transfer\n' > "${ARCHIVE_ERROR_LOG:-/tmp/archive-error.log}"
+      exit 64 ;;
+  esac
+done
 
 workdir=$(mktemp -d "${ARCHIVE_WORK_ROOT:-/tmp}/teslausb-rclone-archive.XXXXXX")
 readonly workdir
@@ -46,9 +55,14 @@ do
   then
     continue
   fi
+  # Only send the files we measured, including names with spaces. A retry
+  # may have fewer source links than the original candidate list.
+  paths="$workdir/paths-$pair"
+  cut -f3- -- "$manifest" > "$paths"
+  LC_ALL=C sort -- "$paths" > "$paths.expected"
 
   if ! "${ARCHIVE_RCLONE_BIN:-rclone}" --config /root/.config/rclone/rclone.conf \
-      copy "${flags[@]}" --files-from "$file_list" "$source_root" "$remote_root" \
+      copy "${flags[@]}" --files-from-raw "$paths" -- "$source_root" "$remote_root" \
       >> "$LOG_FILE" 2>&1
   then
     printf 'rclone copy failed\n' > "${ARCHIVE_ERROR_LOG:-/tmp/archive-error.log}"
@@ -62,11 +76,16 @@ do
     exit 74
   fi
 
+  # A remote without a common hash can pass a normal check on size alone.
+  # Stream the remote bytes and require a match record for every source.
   if ! "${ARCHIVE_RCLONE_BIN:-rclone}" --config /root/.config/rclone/rclone.conf \
-      check "${flags[@]}" --one-way --files-from "$file_list" "$source_root" "$remote_root" \
-      >> "$LOG_FILE" 2>&1
+      check "${flags[@]}" --one-way --download --size-only=false --checkers=1 \
+      --match "$paths.matches" --files-from-raw "$paths" -- "$source_root" "$remote_root" \
+      >> "$LOG_FILE" 2>&1 ||
+     ! LC_ALL=C sort -- "$paths.matches" > "$paths.actual" ||
+     ! cmp -s -- "$paths.expected" "$paths.actual"
   then
-    printf 'rclone destination checksum verification failed\n' > "${ARCHIVE_ERROR_LOG:-/tmp/archive-error.log}"
+    printf 'rclone destination content verification failed or skipped files\n' > "${ARCHIVE_ERROR_LOG:-/tmp/archive-error.log}"
     exit 74
   fi
 
@@ -79,10 +98,13 @@ do
 
   manifest_name=$(archive_manifest_name "$manifest" "$pair")
   if ! "${ARCHIVE_RCLONE_BIN:-rclone}" --config /root/.config/rclone/rclone.conf \
-      copyto "$manifest" "$remote_root/.teslausb-manifests/$manifest_name" \
-      >> "$LOG_FILE" 2>&1
+      copyto "${flags[@]}" -- "$manifest" "$remote_root/.teslausb-manifests/$manifest_name" \
+      >> "$LOG_FILE" 2>&1 ||
+     ! "${ARCHIVE_RCLONE_BIN:-rclone}" --config /root/.config/rclone/rclone.conf \
+      cat "${flags[@]}" -- "$remote_root/.teslausb-manifests/$manifest_name" 2>> "$LOG_FILE" |
+      cmp -s -- "$manifest" -
   then
-    printf 'Failed to publish rclone archive integrity manifest\n' > "${ARCHIVE_ERROR_LOG:-/tmp/archive-error.log}"
+    printf 'Failed to publish or verify rclone archive integrity manifest\n' > "${ARCHIVE_ERROR_LOG:-/tmp/archive-error.log}"
     exit 73
   fi
 

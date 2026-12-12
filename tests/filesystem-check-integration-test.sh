@@ -26,6 +26,7 @@ do
       -e 's@SNAPSHOTS_ROOT=/backingfiles/snapshots@SNAPSHOTS_ROOT="$TEST_SNAPSHOTS_ROOT"@' \
       -e 's@gadget_lock_dir=/run/teslausb@gadget_lock_dir="$TEST_GADGET_RUN_DIR"@' \
       -e 's@udc_class=/sys/class/udc@udc_class="$TEST_UDC_CLASS"@' \
+      -e 's@/root/bin/waitforidle@wait_idle_stub@' \
       -e 's@source /root/bin/snapshot_lock.sh@source "$TEST_REPO_ROOT/run/snapshot_lock.sh"@' \
       -e 's@/root/bin/disable_gadget.sh@disable_gadget_stub@')"
 done
@@ -68,6 +69,29 @@ function disable_gadget_stub {
   printf 'disable\n' >> "$TEST_CALLS"
   return "${TEST_DISABLE_STATUS:-0}"
 }
+function wait_idle_stub {
+  [ "$*" = "--verify 17:12345:1024" ] || return 1
+  if flock -n "$TEST_SNAPSHOTS_ROOT" true ||
+     flock -n "$TEST_GADGET_RUN_DIR/gadget-operation.lock" true ||
+     [ "${TESLAUSB_GADGET_LOCK_HELD:-}" != 1 ]
+  then
+    printf 'UNEXPECTED missing idle lock\n' >> "$TEST_CALLS"
+    return 1
+  fi
+  printf 'idle-check\n' >> "$TEST_CALLS"
+  return "${TEST_IDLE_CHANGED:-0}"
+}
+function run_disconnected_maintenance {
+  if flock -n "$TEST_SNAPSHOTS_ROOT" true ||
+     flock -n "$TEST_GADGET_RUN_DIR/gadget-operation.lock" true ||
+     [ "${TESLAUSB_GADGET_LOCK_HELD:-}" != 1 ]
+  then
+    printf 'UNEXPECTED missing maintenance lock\n' >> "$TEST_CALLS"
+    return 1
+  fi
+  printf 'maintenance-%s\n' "$1" >> "$TEST_CALLS"
+}
+export -f wait_idle_stub run_disconnected_maintenance
 function findmnt {
   if [ "$*" = '-o TARGET -n configfs' ]
   then
@@ -258,6 +282,24 @@ reset_logs
 TEST_DISABLE_STATUS=2 TEST_LIVE_MOUNTS=/mnt/cam expect_status 0 \
   bash -euo pipefail -c 'disconnect_usb_drives_from_host'
 [ "$(<"$TEST_CALLS")" = disable ]
+
+# An archive arrival, post-transfer cleanup, or music sync must not race a
+# writer that resumed during lock acquisition. No actual mount is attempted.
+for mode in freespace music
+do
+  reset_logs
+  TEST_IDLE_CHANGED=1 expect_status 75 bash -euo pipefail -c \
+    "fix_errors_in_images if-disconnected $mode 17:12345:1024"
+  [ "$(<"$TEST_CALLS")" = idle-check ]
+  reset_logs
+  TEST_DISABLE_STATUS=2 expect_status 0 bash -euo pipefail -c \
+    "fix_errors_in_images if-disconnected $mode 17:12345:1024"
+  [ "$(<"$TEST_CALLS")" = $'idle-check\ndisable\nmaintenance-'"$mode" ]
+  reset_logs
+  TEST_DISABLE_STATUS=1 expect_status 78 bash -euo pipefail -c \
+    "fix_errors_in_images if-disconnected $mode 17:12345:1024"
+  [ "$(<"$TEST_CALLS")" = $'idle-check\ndisable' ]
+done
 
 # Failed checking of an independent snapshot copy retains its incomplete image,
 # detaches its loop, and never reaches autofs/indexing. Real flock remains in use.

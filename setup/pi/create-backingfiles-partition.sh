@@ -105,7 +105,7 @@ function refuse_system_data_drive () {
     exit 1
   }
   data_type="$(lsblk -dnro TYPE -- "$data_disk" 2> /dev/null | head -n 1)"
-  if [ "$data_type" != "disk" ]
+  if [ "$data_type" != "disk" ] || [ "$data_disk" != "$resolved_data_drive" ]
   then
     log_progress "STOP: DATA_DRIVE ($DATA_DRIVE) does not resolve to a whole disk."
     exit 1
@@ -175,6 +175,23 @@ function update_fstab {
   fi
 }
 
+# A configured DATA_DRIVE authorizes the initial setup of a blank disk only.
+# A missing label, a swapped disk or an interrupted setup must never cause
+# unattended reformatting. Check both signatures and the kernel device tree.
+function require_blank_external_disk () {
+  local signatures devices
+  if [ "${TESLAUSB_TRANSACTIONAL_UPGRADE:-0}" = 1 ] ||
+     [ -e /teslausb/TESLAUSB_SETUP_FINISHED ] ||
+     ! signatures=$(wipefs --no-act --noheadings --output TYPE -- "$1") ||
+     [ -n "$signatures" ] ||
+     ! devices=$(lsblk --raw --noheadings --output TYPE,MOUNTPOINTS -- "$1") ||
+     ! [[ "$devices" =~ ^disk[[:space:]]*$ ]]
+  then
+    log_progress "STOP: $1 is in use, contains existing data, or cannot be verified as a blank initial setup disk."
+    return 1
+  fi
+}
+
 # Will check for USB Drive before running sd card
 if [ -n "$DATA_DRIVE" ]
 then
@@ -188,14 +205,13 @@ then
   then
     log_progress "Looks like backingfiles and mutable partitions already exist. Skipping partition creation."
   else
-    log_progress "WARNING !!! This will delete EVERYTHING in $DATA_DRIVE."
+    require_blank_external_disk "$DATA_DRIVE"
     # Re-evaluate the resolved device and every protected root/boot disk at the
     # last possible moment. This second fail-closed check protects against a
     # changed device map between preflight and the destructive operation.
     refuse_system_data_drive
-    wipefs -afq "$DATA_DRIVE"
     parted "$DATA_DRIVE" --script mktable gpt
-    log_progress "$DATA_DRIVE fully erased. Creating partitions..."
+    log_progress "Creating partitions on the blank data disk..."
     parted -a optimal -m "$DATA_DRIVE" mkpart primary ext4 '0%' 2GB
     parted -a optimal -m "$DATA_DRIVE" mkpart primary ext4 2GB '100%'
     log_progress "Backing files and mutable partitions created."
@@ -245,50 +261,18 @@ then
     return &> /dev/null || exit 0
   elif blkid "${BACKINGFILES_DEVICE}" | grep -q 'TYPE="ext4"'
   then
-    # special case: convert existing backingfiles from ext4 to xfs
-    log_progress "reformatting existing backingfiles as xfs"
-    systemctl stop teslausb.service || true
-    if [ -e /root/bin/archiveloop ]
-    then
-      exec {ARCHIVELOOP_LOCK_FD}< /root/bin/archiveloop
-      if ! flock -n "$ARCHIVELOOP_LOCK_FD"
-      then
-        log_progress "STOP: archiveloop is still running; refusing destructive filesystem conversion."
-        exit 1
-      fi
-    fi
-    /root/bin/disable_gadget.sh || true
-    if mount | grep -qw "/mnt/cam"
-    then
-      if ! umount /mnt/cam
-      then
-        log_progress "STOP: couldn't unmount /mnt/cam"
-        exit 1
-      fi
-    fi
-    if mount | grep -qw "/backingfiles"
-    then
-      if ! umount /backingfiles
-      then
-        log_progress "STOP: couldn't unmount /backingfiles"
-        exit 1
-      fi
-    fi
-    mkfs.xfs -f -m reflink=1 -L backingfiles "${BACKINGFILES_DEVICE}"
-
-    # update /etc/fstab
-    sed -i 's/LABEL=backingfiles .*/LABEL=backingfiles \/backingfiles xfs auto,rw,noatime 0 2/' /etc/fstab
-    mount /backingfiles
-    log_progress "backingfiles converted to xfs and mounted"
-    return &> /dev/null || exit 0
+    log_progress "STOP: automatic ext4 conversion would erase existing recordings. Back up the drive and migrate to a fresh image."
+    exit 1
   fi
 fi
 
 # backingfiles and mutable partitions either don't exist, or are the wrong type
-if [ -e "${BACKINGFILES_DEVICE}" ] || [ -e "${MUTABLE_DEVICE}" ]
+if [ -e "${BACKINGFILES_DEVICE}" ] || [ -e "${MUTABLE_DEVICE}" ] ||
+   [ "${TESLAUSB_TRANSACTIONAL_UPGRADE:-0}" = 1 ] ||
+   [ -e /teslausb/TESLAUSB_SETUP_FINISHED ]
 then
   log_progress "STOP: partitions already exist, but are not as expected"
-  log_progress "please delete them and re-run setup"
+  log_progress "Check the card and back up data before attempting recovery."
   exit 1
 fi
 

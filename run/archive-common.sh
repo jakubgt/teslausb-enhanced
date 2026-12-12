@@ -158,6 +158,11 @@ archive_status_write() {
   local successful_json
   local last_successful_at
   local message_json
+  local configured=true
+  if [ "${ARCHIVE_SYSTEM:-none}" = none ]
+  then
+    configured=false
+  fi
 
   archive_is_unsigned_integer "$pending_files" || return 2
   archive_is_unsigned_integer "$pending_bytes" || return 2
@@ -183,6 +188,7 @@ archive_status_write() {
   if ! printf '%s\n' \
     '{' \
     '  "schema_version": 1,' \
+    "  \"configured\": $configured," \
     "  \"last_result\": $result_json," \
     "  \"last_started\": $started_json," \
     "  \"last_finished\": $finished_json," \
@@ -228,12 +234,22 @@ archive_manifest_create() {
   local source_path
   local manifest_dir
   local tmp
+  local next_check=$((SECONDS + 15))
 
   manifest_dir=$(dirname -- "$manifest") || return
   archive_prepare_real_directory "$manifest_dir" || return
   tmp=$(mktemp "$manifest_dir/.archive-manifest.XXXXXX") || return
   while IFS= read -r relative || [ -n "$relative" ]
   do
+    if [ "${protect_recording_space:-false}" = true ] && (( SECONDS >= next_check ))
+    then
+      if ! /usr/bin/python3 -I /root/bin/archive-inventory.py check-reserve
+      then
+        rm -f -- "$tmp"
+        return 79
+      fi
+      next_check=$((SECONDS + 15))
+    fi
     [ -n "$relative" ] || continue
     if ! archive_valid_relative_path "$relative"
     then
@@ -266,7 +282,8 @@ archive_manifest_create() {
 archive_manifest_stats() {
   local manifest="$1"
 
-  awk -F '\t' '{ files += 1; bytes += $2 } END { printf "%d %d\n", files, bytes }' "$manifest"
+  # mawk's %d can saturate at 2 GiB on multi-camera batches.
+  awk -F '\t' '{ files += 1; bytes += $2 } END { printf "%d %.0f\n", files, bytes }' "$manifest"
 }
 
 archive_manifest_name() {
@@ -494,6 +511,9 @@ archive_retry_run() {
       return 0
     else
       status=$?
+      # Low recording reserve needs the snapshot lock now. A retry here
+      # would sleep while still blocking the retention worker.
+      if [ "$status" -eq 79 ]; then return 79; fi
     fi
 
     if [ "$ARCHIVE_RETRY_FAILURES" -lt 30 ]

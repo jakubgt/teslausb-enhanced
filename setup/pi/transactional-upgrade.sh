@@ -8,6 +8,9 @@
 # performed by flashing a new image, never by this script.
 
 set -euo pipefail
+# Several helpers return paths via command substitution. A failed file operation
+# must not be hidden by the final printf in one of those helpers.
+shopt -s inherit_errexit
 
 STATE_DIR=${TESLAUSB_RELEASE_STATE_DIR:-/mutable/teslausb/application-releases}
 LIVE_BIN=${TESLAUSB_RELEASE_LIVE_BIN:-/root/bin}
@@ -413,18 +416,28 @@ function validate_release_metadata {
 function verify_release {
   local release_dir="$1"
   local manifest="$release_dir/manifest.sha256"
+  local digest
   if [ ! -d "$release_dir" ] || [ -L "$release_dir" ]
   then
     stop "release directory is unavailable: $release_dir"
     return 1
   fi
   validate_release_metadata "$release_dir" || return 1
-  if [ ! -f "$manifest" ] || [ -L "$manifest" ]
+  if [ ! -f "$manifest" ] || [ -L "$manifest" ] || [ ! -s "$manifest" ]
   then
     stop "release checksum manifest is unavailable below $release_dir"
     return 1
   fi
-  if [ -s "$manifest" ] && ! (cd "$release_dir" && sha256sum -c manifest.sha256 > /dev/null)
+  if [ "${release_dir%/*}" = "$RELEASES_DIR" ]
+  then
+    digest=$(release_digest "$release_dir") || return 1
+    if [ "${release_dir##*/}" != "$digest" ]
+    then
+      stop "release metadata or manifest no longer matches its content address: $release_dir"
+      return 1
+    fi
+  fi
+  if ! (cd "$release_dir" && sha256sum -c --strict manifest.sha256 > /dev/null)
   then
     stop "release checksum verification failed: $release_dir"
     return 1
@@ -515,11 +528,12 @@ function atomic_link {
   local temporary_link="${link_path}.new.$$"
   if [ -e "$temporary_link" ] || [ -L "$temporary_link" ]
   then
-    unlink "$temporary_link"
+    unlink "$temporary_link" || return 1
   fi
-  ln -s -- "$target" "$temporary_link"
-  mv -Tf -- "$temporary_link" "$link_path"
-  durable_sync "$(dirname -- "$link_path")"
+  ln -s -- "$target" "$temporary_link" || return 1
+  mv -Tf -- "$temporary_link" "$link_path" || return 1
+  durable_sync "$(dirname -- "$link_path")" || return 1
+  [ "$(readlink -- "$link_path")" = "$target" ] || return 1
 }
 
 function resolved_link {
@@ -592,8 +606,8 @@ function write_pending_activation {
 function clear_pending_activation {
   if [ -e "$PENDING_ACTIVATION" ] || [ -L "$PENDING_ACTIVATION" ]
   then
-    unlink -- "$PENDING_ACTIVATION"
-    durable_sync "$STATE_DIR"
+    unlink -- "$PENDING_ACTIVATION" || return 1
+    durable_sync "$STATE_DIR" || return 1
   fi
 }
 
@@ -643,7 +657,7 @@ function recover_pending_activation {
     return 1
   fi
   verify_release "$old_release" || return 1
-  current_release=$(resolved_link "$CURRENT_LINK")
+  current_release=$(resolved_link "$CURRENT_LINK") || return 1
   case "$current_release" in
     ''|"$old_release"|"$new_release") ;;
     *)
@@ -652,11 +666,14 @@ function recover_pending_activation {
       ;;
   esac
 
-  atomic_link "$old_release" "$CURRENT_LINK"
-  reconcile_live_links "$old_release"
-  atomic_link "$old_release" "$PREVIOUS_LINK"
-  atomic_link "$old_release" "$LAST_GOOD_LINK"
-  clear_pending_activation
+  # The EXIT trap tests this function in an if statement. Bash disables
+  # errexit throughout that call, so propagate every restoration failure.
+  atomic_link "$old_release" "$CURRENT_LINK" || return 1
+  reconcile_live_links "$old_release" || return 1
+  check_live_entrypoints "$old_release" || return 1
+  atomic_link "$old_release" "$PREVIOUS_LINK" || return 1
+  atomic_link "$old_release" "$LAST_GOOD_LINK" || return 1
+  clear_pending_activation || return 1
   if [ "$restart_services" = true ]
   then
     restart_old_services_best_effort
@@ -672,7 +689,8 @@ function activation_exit_handler {
     log 'Activation was interrupted; restoring the journaled known-good release.'
     if ! recover_pending_activation true
     then
-      log "STOP: automatic recovery failed; $PENDING_ACTIVATION was retained for boot recovery"
+      log "STOP: automatic recovery failed. Inspect $PENDING_ACTIVATION and run recovery before resuming."
+      exit_status=1
     fi
   fi
   exit "$exit_status"
@@ -730,15 +748,19 @@ function ensure_live_links {
   local file_name
   local live_path
   local temporary_link
-  install -d -m 0755 -- "$LIVE_BIN"
+  if [ ! -d "$LIVE_BIN" ]
+  then
+    install -d -m 0755 -- "$LIVE_BIN" || return 1
+  fi
   while IFS= read -r file_name
   do
     [ -n "$file_name" ] || continue
-    validate_destination_name "$file_name"
+    validate_destination_name "$file_name" || return 1
     live_path="$LIVE_BIN/$file_name"
     if [ -d "$live_path" ] && [ ! -L "$live_path" ]
     then
       stop "cannot replace runtime directory with a managed file: $live_path"
+      return 1
     fi
     if [ -L "$live_path" ] && \
        [ "$(readlink -- "$live_path")" = "$CURRENT_LINK/root-bin/$file_name" ]
@@ -748,10 +770,10 @@ function ensure_live_links {
     temporary_link="$LIVE_BIN/.${file_name}.new.$$"
     if [ -e "$temporary_link" ] || [ -L "$temporary_link" ]
     then
-      unlink "$temporary_link"
+      unlink "$temporary_link" || return 1
     fi
-    ln -s -- "$CURRENT_LINK/root-bin/$file_name" "$temporary_link"
-    mv -Tf -- "$temporary_link" "$live_path"
+    ln -s -- "$CURRENT_LINK/root-bin/$file_name" "$temporary_link" || return 1
+    mv -Tf -- "$temporary_link" "$live_path" || return 1
   done < <(awk '$2 ~ /^root-bin\// { sub(/^root-bin\//, "", $2); print $2 }' \
                "$1/manifest.sha256")
 }
@@ -784,7 +806,7 @@ function remove_stale_managed_links {
   while IFS= read -r file_name
   do
     [ -n "$file_name" ] || continue
-    validate_destination_name "$file_name"
+    validate_destination_name "$file_name" || return 1
     desired_entrypoints["$file_name"]=true
   done < <(awk '$2 ~ /^root-bin\// { sub(/^root-bin\//, "", $2); print $2 }' \
                "$1/manifest.sha256")
@@ -799,7 +821,7 @@ function remove_stale_managed_links {
     [ -z "${desired_entrypoints[$file_name]+present}" ] || continue
     if live_link_targets_managed_release "$live_path" "$file_name"
     then
-      unlink -- "$live_path"
+      unlink -- "$live_path" || return 1
       removed=true
       log "Removed stale managed runtime link $live_path"
     fi
@@ -812,8 +834,9 @@ function remove_stale_managed_links {
 }
 
 function reconcile_live_links {
-  ensure_live_links "$1"
-  remove_stale_managed_links "$1"
+  ensure_live_links "$1" || return 1
+  remove_stale_managed_links "$1" || return 1
+  durable_sync "$LIVE_BIN" || return 1
 }
 
 function check_shell_entrypoints {
@@ -892,7 +915,7 @@ function require_stable_service {
   initial_restart_count=$(service_restart_count "$service") || return 1
   while [ "$elapsed" -lt "$SERVICE_STABILITY_SECONDS" ]
   do
-    "$HEALTH_SLEEP" 1
+    "$HEALTH_SLEEP" 1 || return 1
     if ! "$SYSTEMCTL" is-active --quiet "$service" > /dev/null 2>&1
     then
       stop "required service stopped during its stability window: $service"
@@ -913,8 +936,9 @@ function restart_enabled_service {
   local service="$2"
   if ! service_is_enabled "$service"
   then
-    [ "$required" = false ] || stop "required service is not enabled: $service"
-    return 0
+    [ "$required" = false ] && return 0
+    stop "required service is not enabled: $service"
+    return 1
   fi
   "$SYSTEMCTL" restart "$service" || return 1
   wait_for_service "$service" || return 1
@@ -937,7 +961,7 @@ function release_health_check {
   then
     return 0
   fi
-  require_command "$SYSTEMCTL"
+  require_command "$SYSTEMCTL" || return 1
   read -r -a required_services <<< "$REQUIRED_SERVICES" || true
   read -r -a optional_services <<< "$OPTIONAL_SERVICES" || true
   for service in "${required_services[@]}"
@@ -1028,7 +1052,10 @@ function abort_release {
   acquire_lock
   candidate=$(validate_candidate "$1")
   discard_staging_directory "$candidate"
-  restart_old_services_best_effort
+  if [ "${2:-}" != --no-restart ]
+  then
+    restart_old_services_best_effort
+  fi
   log 'Discarded the incomplete candidate; the active application release was unchanged.'
 }
 
@@ -1102,7 +1129,7 @@ Commands:
   prepare SOURCE_TREE               Create a private candidate; print its path
   stage-file CANDIDATE FILE NAME    Checksum and stage one /root/bin entrypoint
   finalize CANDIDATE                Atomically activate, health-check or roll back
-  abort CANDIDATE                   Discard an unactivated candidate
+  abort CANDIDATE [--no-restart]    Discard an unactivated candidate
   rollback                          Activate and verify the previous good release
   verify RELEASE_DIR                Verify metadata and every payload checksum
   status                            Show active, previous and last-known-good state

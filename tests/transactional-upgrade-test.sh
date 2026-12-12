@@ -89,6 +89,8 @@ function release_manager {
     FAKE_SYSTEMCTL_HEALTH_FAILURE="$health_failure" \
     FAKE_SYSTEMCTL_DELAYED_RESTART="$delayed_restart" \
     FAKE_SYSTEMCTL_RESTART_COUNT="$restart_count" \
+    FAKE_SYSTEMCTL_DISABLED="${TEST_DISABLED_SERVICE:-}" \
+    FAKE_RESTART_LOG="$test_root/restarts" \
     "$manager_script" "$@"
 }
 
@@ -101,8 +103,8 @@ cat > "$fake_systemctl" <<'EOF'
 #!/bin/bash
 set -eu
 case "$1" in
-  is-enabled) exit 0 ;;
-  restart) exit 0 ;;
+  is-enabled) [ "$3" != "$FAKE_SYSTEMCTL_DISABLED" ] ;;
+  restart) echo "$2" >> "$FAKE_RESTART_LOG" ;;
   is-active)
     [ ! -e "$FAKE_SYSTEMCTL_HEALTH_FAILURE" ]
     ;;
@@ -219,6 +221,21 @@ assert_file_contains "$live_bin/archiveloop" old-archive
 assert_file_contains "$live_bin/obsolete-tool" old-obsolete
 [ -x "$live_bin/teslausb-upgrade" ] || fail 'rollback control plane disappeared with the old release'
 
+# A required service that cannot be shown enabled must never count as
+# healthy. Optional services can still be deliberately disabled.
+candidate=$(release_manager prepare "$source_dir")
+release_manager stage-file "$candidate" "$source_dir/run/archiveloop" archiveloop
+if TEST_DISABLED_SERVICE=teslausb.service release_manager finalize "$candidate" \
+    > "$test_root/disabled.out" 2> "$test_root/disabled.err"
+then
+  fail 'disabled required recorder passed health checks'
+fi
+assert_file_contains "$test_root/disabled.err" 'required service is not enabled: teslausb.service'
+[ "$(readlink -f "$state_dir/current")" = "$bootstrap_release" ] ||
+  fail 'disabled required recorder changed the active release'
+[ "$(readlink -f "$state_dir/last-known-good")" = "$bootstrap_release" ] ||
+  fail 'disabled required recorder changed the known-good release'
+
 # A later candidate that cannot make its required service healthy must restore
 # the active release without leaving a mixed set of runtime files.
 cat > "$source_dir/setup/pi/setup-teslausb" <<'EOF'
@@ -294,6 +311,31 @@ unset TEST_ABANDON_AFTER_SWITCH
 interrupted_release=$(readlink -f "$state_dir/current")
 [ "$interrupted_release" != "$bootstrap_release" ] || \
   fail 'interruption injection occurred before the current pointer switched'
+# The trap invokes recovery in a conditional, where errexit is suppressed.
+# Inject a failed pointer swap and check the same catch path retains its
+# journal. Stub only mv; all other recovery code uses this on-disk fixture.
+mkdir "$test_root/fail-rename"
+printf '#!/bin/bash\nexit 1\n' > "$test_root/fail-rename/mv"
+chmod 0755 "$test_root/fail-rename/mv"
+sed '/^require_root$/,$d' "$manager_script" > "$test_root/trap-test"
+cat >> "$test_root/trap-test" <<'EOF'
+arm_activation_trap
+exit 42
+EOF
+: > "$test_root/restarts"
+if PATH="$test_root/fail-rename:$PATH" \
+   TESLAUSB_RELEASE_STATE_DIR="$state_dir" TESLAUSB_RELEASE_LIVE_BIN="$live_bin" \
+   TESLAUSB_SYSTEMCTL="$fake_systemctl" FAKE_RESTART_LOG="$test_root/restarts" \
+   FAKE_SYSTEMCTL_DISABLED='' bash "$test_root/trap-test" 2> "$test_root/trap.err"
+then
+  fail 'failed recovery reported success'
+fi
+assert_file_contains "$test_root/trap.err" 'automatic recovery failed'
+assert_file_not_contains "$test_root/trap.err" 'Recovered interrupted activation'
+[ ! -s "$test_root/restarts" ] || fail 'failed recovery restarted services'
+[ -f "$state_dir/pending-activation" ] || fail 'failed recovery erased the journal'
+[ "$(readlink -f "$state_dir/current")" = "$interrupted_release" ] ||
+  fail 'rename failure did not leave the original state'
 release_manager recover
 [ "$(readlink -f "$state_dir/current")" = "$bootstrap_release" ] || \
   fail 'boot recovery did not restore the journaled known-good release'
@@ -317,6 +359,21 @@ release_manager preflight
   fail 'preflight did not recover a pending activation'
 [ ! -e "$state_dir/pending-activation" ] || \
   fail 'preflight recovery did not clear its journal'
+
+# Truncation of the manifest itself must not skip integrity checks.
+cp "$new_release/manifest.sha256" "$test_root/good.manifest"
+: > "$new_release/manifest.sha256"
+if release_manager verify "$new_release" > /dev/null 2>&1
+then
+  fail 'empty release manifest passed verification'
+fi
+head -n 1 "$test_root/good.manifest" > "$new_release/manifest.sha256"
+if release_manager verify "$new_release" > /dev/null 2>&1
+then
+  fail 'truncated release manifest passed content-address verification'
+fi
+cp "$test_root/good.manifest" "$new_release/manifest.sha256"
+release_manager verify "$new_release"
 
 # Any post-activation corruption must be detected by the stored checksums.
 chmod u+w "$new_release/root-bin/archiveloop"
@@ -346,6 +403,10 @@ assert_file_contains "$test_root/armv7.err" 'architecture armv7l is unsupported'
 unset TEST_ARCHITECTURE
 
 candidate=$(release_manager prepare "$source_dir")
+: > "$test_root/restarts"
+release_manager abort "$candidate" --no-restart
+[ ! -s "$test_root/restarts" ] || fail 'staging failure restarted healthy services'
+candidate=$(release_manager prepare "$source_dir")
 release_manager abort "$candidate"
 [ ! -e "$candidate" ] || fail 'abort did not remove the private incomplete candidate'
 
@@ -361,7 +422,7 @@ release_manager stage-file "$candidate" \
   "$source_dir/run/archiveloop" archiveloop
 release_manager stage-file "$candidate" \
   "$source_dir/setup/pi/transactional-upgrade.sh" teslausb-upgrade
-reduced_release=$(release_manager finalize "$candidate")
+reduced_release=$(TEST_DISABLED_SERVICE=nginx.service release_manager finalize "$candidate")
 [ "$(readlink -f "$state_dir/current")" = "$reduced_release" ] || \
   fail 'reduced manifest was not activated'
 if [ -e "$live_bin/obsolete-tool" ] || [ -L "$live_bin/obsolete-tool" ]

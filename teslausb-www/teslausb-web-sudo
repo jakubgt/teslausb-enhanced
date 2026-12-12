@@ -195,11 +195,11 @@ case "$1" in
     ;;
   gadget-enable)
     unset TESLAUSB_GADGET_LOCK_HELD
-    exec /root/bin/enable_gadget.sh
+    exec /root/bin/enable_gadget.sh --verify-web
     ;;
   gadget-disable)
     unset TESLAUSB_GADGET_LOCK_HELD
-    exec /root/bin/disable_gadget.sh
+    exec /root/bin/disable_gadget.sh --verify-web
     ;;
   gadget-repair)
     unset TESLAUSB_REPAIR_ALLOW_TEST_OVERRIDES TESLAUSB_BACKINGFILES_ROOT \

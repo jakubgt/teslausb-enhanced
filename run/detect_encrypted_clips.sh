@@ -9,6 +9,7 @@ set -eu
 status_file=
 archive_list=
 archive_root=
+short_list=
 declare -a search_roots=()
 while [ "$#" -gt 0 ]
 do
@@ -35,6 +36,11 @@ do
         exit 2
       }
       archive_root="$2"
+      shift 2
+      ;;
+    --short-list)
+      [ "$#" -ge 2 ] || exit 2
+      short_list="$2"
       shift 2
       ;;
     --)
@@ -87,28 +93,50 @@ then
   }
   archive_list_tmp=$(mktemp "$archive_list_dir/.encrypted-clips-prune.XXXXXX")
   trap 'rm -f -- "$archive_list_tmp"' EXIT
+  if [ -n "$short_list" ]
+  then
+    [ "$short_list" = "$archive_list_dir/ignore_files" ] || exit 1
+    (set -C; : > "$short_list")
+  fi
   while IFS= read -r archive_candidate || [ -n "$archive_candidate" ]
   do
     keep_candidate=true
-    case "$archive_candidate" in
-      EncryptedClips | EncryptedClips/* | */EncryptedClips | */EncryptedClips/*)
-        keep_candidate=false
+    case "/${archive_candidate,,}/" in
+      */encryptedclips/*)
+        continue
         ;;
     esac
     case "$archive_candidate" in
-      '' | /* | ../* | */../* | */.. | . | .. | *$'\r'* | *$'\t'*)
-        keep_candidate=false
+      '' | /* | ../* | */../* | */.. | . | .. | ./* | */./* | */. | *//* | *$'\r'* | *$'\t'*)
+        echo "invalid archive inventory entry" >&2
+        exit 1
         ;;
     esac
     if [ "$keep_candidate" = true ]
     then
-      candidate_path=$(realpath -e -- "$canonical_archive_root/$archive_candidate") ||
-        keep_candidate=false
-      case "${candidate_path:-}" in
-        */EncryptedClips | */EncryptedClips/*)
+      candidate_path=$(realpath -e -- "$canonical_archive_root/$archive_candidate") || {
+        echo "archive inventory entry could not be resolved" >&2
+        exit 1
+      }
+      case "${candidate_path,,}/" in
+        */encryptedclips/*)
           keep_candidate=false
           ;;
       esac
+    fi
+    if [ "$keep_candidate" = true ] && [ -n "$short_list" ]
+    then
+      [ -f "$candidate_path" ] || exit 1
+      if [[ "$archive_candidate" == *.mp4 ]]
+      then
+        bytes=$(stat -L --format='%s' -- "$candidate_path") || exit 1
+        [[ "$bytes" =~ ^[0-9]{1,18}$ ]] || exit 1
+        if (( 10#$bytes < 100000 ))
+        then
+          printf '%s\n' "$archive_candidate" >> "$short_list"
+          keep_candidate=false
+        fi
+      fi
     fi
     if [ "$keep_candidate" = true ]
     then
@@ -122,7 +150,7 @@ then
   exit 0
 fi
 
-if [ -n "$archive_root" ]
+if [ -n "$archive_root" ] || [ -n "$short_list" ]
 then
   echo "--archive-root requires --prune-archive-list" >&2
   exit 2

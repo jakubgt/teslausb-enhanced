@@ -6,6 +6,13 @@ readonly script_dir
 source "$script_dir/cgi-common.sh"
 
 cgi_require_mutation
+# Older services do not publish a configured flag. Keep compatibility until
+# the service explicitly reports a disabled archive, including after reboot.
+if archive_status=$(cgi_archive_status "${ARCHIVE_STATUS_FILE:-/mutable/teslausb/archive-status.json}") &&
+   [[ "$archive_status" =~ \"configured\"[[:space:]]*:[[:space:]]*false[[:space:]]*[,}] ]]
+then
+  cgi_error '409 Conflict' 'No archive destination is configured. Set one up before requesting a sync.'
+fi
 if ! touch /tmp/archive_is_unreachable
 then
   cgi_error '500 Internal Server Error' 'Unable to trigger archive sync.'

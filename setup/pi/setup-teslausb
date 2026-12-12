@@ -54,14 +54,6 @@ function cleanup_setup_tmpdir () {
       printf '%s\n' "WARNING: could not unmount the private diagnostics staging directory" >&2
     fi
   fi
-  if mountpoint -q -- "$TESLAUSB_SETUP_TMPDIR/sourcedir" 2> /dev/null
-  then
-    if ! umount "$TESLAUSB_SETUP_TMPDIR/sourcedir"
-    then
-      cleanup_safe=false
-      printf '%s\n' "WARNING: could not unmount the private source staging directory" >&2
-    fi
-  fi
   if [ "$cleanup_safe" = "true" ]
   then
     rm -rf -- "$TESLAUSB_SETUP_TMPDIR"
@@ -133,6 +125,81 @@ function verify_tzupdate_checksum () {
   [ "$actual_sha256" = "$expected_sha256" ]
 }
 
+# A managed update must be chosen by the operator, independently of REPO,
+# BRANCH, SOURCE_DIR and any setup file. Check the exact bytes we will unpack
+# before reading any candidate script. Never follow links or extract devices.
+function prepare_enhanced_source () {
+  if [ "$#" -ne 2 ] || [[ "$1" != /* || ! "$2" =~ ^[0-9a-fA-F]{64}$ ]]
+  then
+    echo 'Usage: setup-teslausb upgrade /absolute/path/to/enhanced-source.tar.gz TRUSTED_SHA256' >&2
+    return 1
+  fi
+  local destination="$TESLAUSB_SETUP_TMPDIR/sourcedir"
+  python3 -I - "$1" "$2" "$destination" <<'PY' || return 1
+import hashlib
+import io
+import os
+import pathlib
+import re
+import shutil
+import stat
+import sys
+import tarfile
+
+archive, expected, destination = sys.argv[1:]
+root = pathlib.Path(destination)
+limit = 32 * 1024 * 1024
+with os.fdopen(os.open(archive, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as src:
+    if not stat.S_ISREG(os.fstat(src.fileno()).st_mode):
+        sys.exit("STOP: select a regular Enhanced source archive")
+    payload = src.read(limit + 1)
+if len(payload) > limit or hashlib.sha256(payload).hexdigest() != expected.lower():
+    sys.exit("STOP: oversized Enhanced archive or SHA-256 mismatch")
+
+root.mkdir(mode=0o700)
+prefix = None
+total = 0
+with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as tar:
+    for number, member in enumerate(tar):
+        parts = member.name.rstrip("/").split("/")
+        if prefix is None:
+            prefix = parts[0]
+        total += member.size
+        if (number >= 8192 or total > 64 * 1024 * 1024 or member.size < 0
+                or not re.fullmatch(r"teslausb-enhanced-[A-Za-z0-9_.+-]+", prefix)
+                or parts[0] != prefix or any(p in ("", ".", "..") for p in parts)
+                or not (member.isdir() or member.isfile())):
+            sys.exit("STOP: unexpected Enhanced source archive layout")
+        if member.isdir() or len(parts) < 2 or parts[1] not in {
+            "VERSION", "LICENSE", "setup", "run", "teslausb-www", "pi-gen-sources"
+        }:
+            continue
+        target = root.joinpath(*parts[1:])
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tar.extractfile(member) as src, target.open("xb") as dst:
+            shutil.copyfileobj(src, dst)
+        target.chmod(0o755 if member.mode & 0o111 else 0o644)
+for relative in ("VERSION", "setup/pi/setup-teslausb", "setup/pi/envsetup.sh",
+                 "setup/pi/transactional-upgrade.sh", "run/archiveloop",
+                 "pi-gen-sources/00-teslausb-tweaks/files/teslausb-config-loader.sh",
+                 "pi-gen-sources/00-teslausb-tweaks/files/teslausb_config.py",
+                 "teslausb-www/html/modern/index.html"):
+    if not (root / relative).is_file() or not (root / relative).stat().st_size:
+        sys.exit(f"STOP: missing Enhanced source file {relative}")
+PY
+  export SOURCE_DIR="$destination"
+}
+
+if [ "${1:-}" = upgrade ]
+then
+  prepare_enhanced_source "${@:2}" || exit 1
+elif [ "${TESLAUSB_TRANSACTIONAL_UPGRADE:-0}" != 1 ]
+then
+  # Reconfiguration and first boot use only the installed image's bundle.
+  export SOURCE_DIR=/usr/local/share/teslausb-source
+fi
+readonly SOURCE_DIR
+
 function copy_script () {
   local remote_path="$1"
   local name="${3:-${1/*\/}}"
@@ -145,20 +212,10 @@ function copy_script () {
     return 1
   fi
 
-  if [ -z ${SOURCE_DIR:+x} ]
+  if [ -z "${SOURCE_DIR:-}" ] || [ ! -f "$SOURCE_DIR/setup/pi/setup-teslausb" ]
   then
-    if declare -F download_sources &> /dev/null
-    then
-      download_sources
-    else
-      export SOURCE_DIR="$TESLAUSB_SETUP_TMPDIR/sourcedir"
-      mkdir -m 0700 "$SOURCE_DIR"
-      mount -t tmpfs -o nodev,nosuid,mode=0700 none "$SOURCE_DIR"
-      (
-        cd "$SOURCE_DIR"
-        curlwrapper -L "https://github.com/${REPO}/teslausb/archive/${BRANCH}.tar.gz" | tar zxf - --strip-components=1
-      )
-    fi
+    setup_progress 'STOP: Enhanced source is missing. Use a verified Enhanced image or source archive.'
+    return 1
   fi
 
   # A transactional upgrade builds the complete /root/bin candidate without
@@ -184,7 +241,7 @@ function copy_script () {
      [[ "$(readlink -- "$managed_target")" == \
         */application-releases/current/root-bin/* ]]
   then
-    setup_progress "STOP: $managed_target belongs to an immutable release. Run '$0 upgrade' instead of overwriting it."
+    setup_progress "STOP: $managed_target belongs to an immutable release. Use a verified Enhanced source upgrade."
     return 1
   fi
 
@@ -325,7 +382,7 @@ then
     fi
   done
   unset setup_secret_name
-  REPO=${REPO:-marcone}
+  REPO=${REPO:-jakubgt}
   BRANCH=${BRANCH:-main-dev}
   validate_source_coordinates || exit 1
   copy_script pi-gen-sources/00-teslausb-tweaks/files/teslausb-config-loader.sh "$THISDIR"
@@ -345,7 +402,7 @@ REBOOT=false
 # wpa_supplicant should have an explicit regulatory country. Never guess one:
 # the wrong value can enable channels that are illegal at the device location.
 WPA=/etc/wpa_supplicant/wpa_supplicant.conf
-if [ -e "$WPA" ] && ! grep -q "country=" $WPA && grep -q "network=" $WPA
+if [ "$#" -eq 0 ] && [ -e "$WPA" ] && ! grep -q "country=" $WPA && grep -q "network=" $WPA
 then
   if [[ "${WIFI_COUNTRY:-}" =~ ^[A-Z]{2}$ ]]
   then
@@ -368,7 +425,8 @@ declare -rx ROOT_PARTITION_DEVICE
 readonly ROOT_PART_NUM=${ROOT_PARTITION_DEVICE:0-1}
 INCREASE_ROOT_SIZE=$(($(dehumanize "$INCREASE_ROOT_SIZE") / 512))
 
-if [ "$INCREASE_ROOT_SIZE" != "0" ] && [ ! -e "${BOOT_DEVICE_PARTITION_PREFIX}$((ROOT_PART_NUM+1))" ]
+if [ "$#" -eq 0 ] && [ "${TESLAUSB_TRANSACTIONAL_UPGRADE:-0}" != 1 ] && \
+   [ "$INCREASE_ROOT_SIZE" != "0" ] && [ ! -e "${BOOT_DEVICE_PARTITION_PREFIX}$((ROOT_PART_NUM+1))" ]
 then
   if [ ! -e /root/TESLAUSB_ROOT_PARTITION_INCREASED ]
   then
@@ -711,12 +769,15 @@ function create_usb_drive_backing_files () {
   update_backingfiles_fstab_entry $BACKINGFILES_MOUNTPOINT/boombox_disk.bin /mnt/boombox
 
   # mount cam image and make sure the right directories exist
-  umount /mnt/cam > /dev/null || true
-  local ret=0
-  /root/bin/disable_gadget.sh || ret=$?
-  if (( (ret == 0) || (ret == 2) ))
+  disable_gadget_for_upgrade
+  unmount_if_mounted_for_upgrade /mnt/cam
+  if [ ! -f /backingfiles/cam_disk.bin ] || ! mount_with_retry /mnt/cam
   then
-    if [ -e /backingfiles/cam_disk.bin ] && mount_with_retry /mnt/cam
+    setup_progress "STOP: camera drive unavailable. Cannot create or verify TeslaCam."
+    return 1
+  fi
+  (
+    if mountpoint -q -- /mnt/cam
     then
       mkdir -p /mnt/cam/TeslaCam
       mkdir -p /mnt/cam/TeslaTrackMode
@@ -738,33 +799,36 @@ function create_usb_drive_backing_files () {
         rm -f -- "$TESLAUSB_SETUP_TMPDIR/allfiles.txt" "$TESLAUSB_SETUP_TMPDIR/stilloncard.txt"
       fi
 
-      umount -l /mnt/cam || setup_progress "failed to unmount /mnt/cam"
+      umount /mnt/cam || { setup_progress "STOP: failed to unmount /mnt/cam"; exit 1; }
+    else
+      setup_progress "STOP: cannot verify the camera mount."
+      exit 1
     fi
 
-    if [ -e /backingfiles/music_disk.bin ] && mount_with_retry /mnt/music
+    if [ -e /backingfiles/music_disk.bin ]
     then
+      mount_with_retry /mnt/music
       touch /mnt/music/.metadata_never_index
-      umount -l /mnt/music || setup_progress "failed to unmount /mnt/music"
+      umount /mnt/music
     fi
 
-    if [ -e /backingfiles/lightshow_disk.bin ] && mount_with_retry /mnt/lightshow
+    if [ -e /backingfiles/lightshow_disk.bin ]
     then
+      mount_with_retry /mnt/lightshow
       mkdir -p /mnt/lightshow/LightShow
       touch /mnt/lightshow/.metadata_never_index
-      umount -l /mnt/lightshow || setup_progress "failed to unmount /mnt/lightshow"
+      umount /mnt/lightshow
     fi
 
-    if [ -e /backingfiles/boombox_disk.bin ] && mount_with_retry /mnt/boombox
+    if [ -e /backingfiles/boombox_disk.bin ]
     then
+      mount_with_retry /mnt/boombox
       mkdir -p /mnt/boombox/Boombox
       touch /mnt/boombox/.metadata_never_index
-      umount -l /mnt/boombox || setup_progress "failed to unmount /mnt/boombox"
+      umount /mnt/boombox
     fi
 
-  else
-    setup_progress "STOP: Couldn't check image"
-    exit 1
-  fi
+  )
 }
 
 function configure_hostname () {
@@ -962,7 +1026,7 @@ function cmd_install {
 }
 
 function cmd_selfupdate {
-  echo "The 'selfupdate' command is no longer supported. Run '$0 upgrade' instead."
+  echo "For Enhanced application upgrades use a verified source archive and its trusted SHA-256."
   exit 0
 }
 
@@ -988,18 +1052,15 @@ function cmd_upgrade {
     "$TESLAUSB_TRANSACTION_MANAGER" prepare "$SOURCE_DIR"
   )
   export TESLAUSB_UPGRADE_STAGING_DIR
-  "$TESLAUSB_TRANSACTION_MANAGER" stage-file "$TESLAUSB_UPGRADE_STAGING_DIR" \
-    "$TESLAUSB_UPGRADE_DIR/setup-teslausb" setup-teslausb
-  "$TESLAUSB_TRANSACTION_MANAGER" stage-file "$TESLAUSB_UPGRADE_STAGING_DIR" \
-    "$TESLAUSB_UPGRADE_DIR/envsetup.sh" envsetup.sh
-  "$TESLAUSB_TRANSACTION_MANAGER" stage-file "$TESLAUSB_UPGRADE_STAGING_DIR" \
-    "$TESLAUSB_UPGRADE_DIR/teslausb-config-loader.sh" teslausb-config-loader.sh
-  "$TESLAUSB_TRANSACTION_MANAGER" stage-file "$TESLAUSB_UPGRADE_STAGING_DIR" \
-    "$TESLAUSB_UPGRADE_DIR/teslausb_config.py" teslausb_config.py
-  "$TESLAUSB_TRANSACTION_MANAGER" stage-file "$TESLAUSB_UPGRADE_STAGING_DIR" \
-    "$TESLAUSB_TRANSACTION_MANAGER" teslausb-upgrade
+  if ! stage_upgrade_manager
+  then
+    "$TESLAUSB_TRANSACTION_MANAGER" abort "$TESLAUSB_UPGRADE_STAGING_DIR" --no-restart
+    return 1
+  fi
 
-  exec bash -c '
+  # Keep the EXIT cleanup trap in the parent so failed upgrades do not leave
+  # source archives in the Pi's RAM-backed temporary directory.
+  bash -c '
     if TESLAUSB_TRANSACTIONAL_UPGRADE=1 \
          "$TESLAUSB_UPGRADE_DIR/setup-teslausb" upgrade_prepare &&
        TESLAUSB_TRANSACTIONAL_UPGRADE=1 NO_REBOOT_PROMPT=1 \
@@ -1010,7 +1071,12 @@ function cmd_upgrade {
       exit 0
     else
       upgrade_status=$?
-      "$TESLAUSB_TRANSACTION_MANAGER" abort "$TESLAUSB_UPGRADE_STAGING_DIR" || true
+      if [ -f "$TESLAUSB_UPGRADE_DIR/stop-requested" ]
+      then
+        "$TESLAUSB_TRANSACTION_MANAGER" abort "$TESLAUSB_UPGRADE_STAGING_DIR" || true
+      else
+        "$TESLAUSB_TRANSACTION_MANAGER" abort "$TESLAUSB_UPGRADE_STAGING_DIR" --no-restart || true
+      fi
       exit "$upgrade_status"
     fi
   '
@@ -1043,6 +1109,7 @@ function stop_required_service_for_upgrade {
     setup_progress "STOP: required service is absent: $service_name"
     return 1
   fi
+  touch "${TESLAUSB_UPGRADE_DIR:?}/stop-requested" || return 1
   systemctl stop "$service_name" || {
     setup_progress "STOP: could not stop required service $service_name"
     return 1
@@ -1074,14 +1141,14 @@ function stop_optional_service_for_upgrade {
   fi
 }
 
-function gadget_is_prepared {
+function gadget_is_detached {
   local configfs_root
   if [ -d /sys/module/g_mass_storage ]
   then
-    return 0
+    return 1
   fi
   configfs_root=$(findmnt -o TARGET -n configfs 2> /dev/null) || return 1
-  [ -d "$configfs_root/usb_gadget/teslausb" ]
+  [ -n "$configfs_root" ] && [ ! -d "$configfs_root/usb_gadget/teslausb" ]
 }
 
 function disable_gadget_for_upgrade {
@@ -1098,17 +1165,11 @@ function disable_gadget_for_upgrade {
   else
     disable_status=$?
   fi
-  if gadget_is_prepared
+  if { [ "$disable_status" -ne 0 ] && [ "$disable_status" -ne 2 ]; } ||
+      ! gadget_is_detached
   then
-    setup_progress "STOP: USB gadget remained prepared after disable attempt (status $disable_status): $disable_output"
+    setup_progress "STOP: could not verify USB detachment (status $disable_status): $disable_output"
     return 1
-  fi
-  # Exit 2 means the configfs gadget was already absent. Other non-zero exits
-  # are safe only because the state check above proved no module/configfs
-  # gadget still references a backing file.
-  if [ "$disable_status" -ne 0 ] && [ "$disable_status" -ne 2 ]
-  then
-    setup_progress "USB gadget disable returned $disable_status after reaching a safe detached state: $disable_output"
   fi
 }
 
@@ -1176,6 +1237,17 @@ function cmd_upgrade_prepare {
   )
 }
 
+function stage_upgrade_manager {
+  local file
+  for file in setup-teslausb envsetup.sh teslausb-config-loader.sh teslausb_config.py
+  do
+    "$TESLAUSB_TRANSACTION_MANAGER" stage-file "$TESLAUSB_UPGRADE_STAGING_DIR" \
+      "$TESLAUSB_UPGRADE_DIR/$file" "$file" || return 1
+  done
+  "$TESLAUSB_TRANSACTION_MANAGER" stage-file "$TESLAUSB_UPGRADE_STAGING_DIR" \
+    "$TESLAUSB_TRANSACTION_MANAGER" teslausb-upgrade
+}
+
 function cmd_upgrade_finish {
   if [ -z "${TESLAUSB_UPGRADE_DIR:-}" ] || [ -L "$TESLAUSB_UPGRADE_DIR" ] || \
      [ ! -f "$TESLAUSB_UPGRADE_DIR/setup-teslausb" ] || \
@@ -1187,16 +1259,7 @@ function cmd_upgrade_finish {
     setup_progress "STOP: the private upgrade staging directory is unavailable"
     exit 1
   fi
-  "$TESLAUSB_TRANSACTION_MANAGER" stage-file "$TESLAUSB_UPGRADE_STAGING_DIR" \
-    "$TESLAUSB_UPGRADE_DIR/setup-teslausb" setup-teslausb
-  "$TESLAUSB_TRANSACTION_MANAGER" stage-file "$TESLAUSB_UPGRADE_STAGING_DIR" \
-    "$TESLAUSB_UPGRADE_DIR/envsetup.sh" envsetup.sh
-  "$TESLAUSB_TRANSACTION_MANAGER" stage-file "$TESLAUSB_UPGRADE_STAGING_DIR" \
-    "$TESLAUSB_UPGRADE_DIR/teslausb-config-loader.sh" teslausb-config-loader.sh
-  "$TESLAUSB_TRANSACTION_MANAGER" stage-file "$TESLAUSB_UPGRADE_STAGING_DIR" \
-    "$TESLAUSB_UPGRADE_DIR/teslausb_config.py" teslausb_config.py
-  "$TESLAUSB_TRANSACTION_MANAGER" stage-file "$TESLAUSB_UPGRADE_STAGING_DIR" \
-    "$TESLAUSB_TRANSACTION_MANAGER" teslausb-upgrade
+  stage_upgrade_manager
   # Full setup may have rewritten unit files after the recovery guard was
   # installed. Health checks must exercise the definitions that the next boot
   # will actually load.
@@ -1375,9 +1438,9 @@ function diagnose {
       echo "WARNING: /mutable is low on inodes: ${inodes}% used"
     fi
 
-    if [[ "$BRANCH" != "main-dev" || "$REPO" != "marcone" ]]
+    if [[ "$BRANCH" != "main-dev" || "$REPO" != "jakubgt" ]]
     then
-      echo "WARNING: using $REPO/$BRANCH"
+      echo "Legacy REPO and BRANCH settings do not select Enhanced updates"
     fi
 
     if [ -x /root/bin/archive-filter ]
@@ -1520,8 +1583,6 @@ then
   setup_progress "WARNING: 'INSTALL_DIR' setup variable no longer supported"
 fi
 
-BRANCHNAME="$BRANCH"
-
 if [ -n "${1:+x}" ]
 then
   command=cmd_$1
@@ -1572,7 +1633,7 @@ if cmp -s "$tmpdir/setup-teslausb" "$0"
 then
   setup_progress "$0 is up to date"
 else
-  setup_progress "WARNING: $BRANCHNAME contains a different version of $0. It is recommended to run '$0 upgrade' to get the latest version."
+  setup_progress "WARNING: The bundled setup differs from $0. Use a verified Enhanced source archive for upgrades."
 fi
 
 copy_script pi-gen-sources/00-teslausb-tweaks/files/rc.local "$tmpdir" &> /dev/null
@@ -1672,13 +1733,15 @@ fi
 sed -i '/source \/root\/bin\/setup-teslausb/d' /root/.bashrc
 
 # UX courtesy reminders
+sed -i -e "s|Run 'bin/setup-teslausb upgrade' to update to the latest version of teslausb,|Enhanced updates require a verified source archive and trusted SHA-256.|" \
+       -e "s|or run 'bin/remountfs_rw'|Run 'bin/remountfs_rw'|" /root/.bashrc
 if ! grep -q TESLAUSB_TIP1 /root/.bashrc
 then
   cat >> /root/.bashrc <<- EOC
 	if [ -n "\$PS1" ]; then
 		cat << TESLAUSB_TIP1
-		Run 'bin/setup-teslausb upgrade' to update to the latest version of teslausb,
-		or run 'bin/remountfs_rw' to allow writing to the root partition.
+		Enhanced updates require a verified source archive and trusted SHA-256.
+		Run 'bin/remountfs_rw' to allow writing to the root partition.
 
 		TESLAUSB_TIP1
 	fi

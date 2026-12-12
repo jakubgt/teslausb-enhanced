@@ -328,9 +328,50 @@ class FilesystemLifecycle(unittest.TestCase):
         with self.store.locked(), patch.object(self.store, 'save', side_effect=OSError('fsync uncertain')):
             with self.assertRaises(OSError): self.store.move(EVENT)
             self.assertEqual(len(list((self.root / 'objects').iterdir())), 1)
+        with self.assertRaisesRegex(trash.TrashError, 'index is missing'):
+            with self.store.locked(): self.store.cleanup()
+        self.assertEqual(len(list((self.root / 'objects').iterdir())), 1)
+
+    def test_missing_manifest_preserves_restored_and_trashed_objects(self):
         with self.store.locked():
-            self.assertEqual(self.store.document['events'], {})
-            self.store.cleanup()
+            moved = self.store.move(EVENT)
+            self.store.restore([moved['id']])
+        original = self.root / 'objects' / moved['object'] / NAME
+        (self.root / 'manifest.json').unlink()
+        self.now += 90 * 86400
+        for operation in (self.store.cleanup, self.store.status, lambda: self.store.move(EVENT)):
+            with self.assertRaisesRegex(trash.TrashError, 'index is missing') as error:
+                with self.store.locked(): operation()
+            self.assertEqual(error.exception.status, 503)
+            self.assertEqual(original.read_bytes(), b'original')
+            self.assertFalse((self.root / 'manifest.json').exists())
+
+    def test_cleanup_only_reclaims_unpublished_staging_or_confirmed_deletions(self):
+        with self.store.locked():
+            self.store.save()
+            moved = self.store.move(EVENT)
+            with patch.object(self.store, 'remove_object', side_effect=OSError('interrupt purge')):
+                with self.assertRaises(OSError): self.store.delete([moved['id']])
+        objects = self.root / 'objects'
+        orphan = objects / ('b' * 32)
+        orphan.mkdir()
+        (orphan / NAME).write_bytes(b'preserve')
+        staging = objects / ('.copy-' + 'c' * 32)
+        staging.mkdir()
+        (staging / NAME).write_bytes(b'incomplete')
+        with self.store.locked():
+            self.assertEqual(self.store.cleanup()['expired'], 0)
+            self.assertEqual((orphan / NAME).read_bytes(), b'preserve')
+            self.assertFalse((objects / moved['object']).exists())
+            self.assertFalse(staging.exists())
+
+    def test_interrupted_first_staging_does_not_block_a_fresh_store(self):
+        with self.store.locked():
+            staging = self.root / 'objects' / ('.copy-' + 'c' * 32)
+            staging.mkdir()
+            (staging / NAME).write_bytes(b'incomplete')
+        with self.store.locked():
+            self.assertEqual(self.store.cleanup()['expired'], 0)
             self.assertEqual(list((self.root / 'objects').iterdir()), [])
 
     def test_changed_clock_after_copy_aborts_without_tombstone(self):

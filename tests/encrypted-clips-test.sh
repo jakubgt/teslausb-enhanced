@@ -196,8 +196,11 @@ then
   echo "detector invokes cryptographic or Tesla-account tooling" >&2
   exit 1
 fi
-grep -F '! -path "${CAM_MOUNT}/TeslaCam/EncryptedClips/*"' "$REPO_ROOT/run/archiveloop" > /dev/null
-[ "$(grep -F -c "! -path './TeslaCam/EncryptedClips/*'" "$REPO_ROOT/run/archiveloop")" -ge 2 ]
+# Both live cleanup paths are delegated to helpers with behavioral tests for
+# protected folders. There must be no blanket find/xargs deletion path left.
+grep -F '/root/bin/preserve-recovery.py "$CAM_MOUNT"' "$REPO_ROOT/run/archiveloop" > /dev/null
+grep -F 'archive_inventory cleanup "$CAM_MOUNT"' "$REPO_ROOT/run/archiveloop" > /dev/null
+if grep -E 'xargs .*rm |eval .*find' "$REPO_ROOT/run/archiveloop"; then exit 1; fi
 grep -F 'latest_snapshot=$(find /backingfiles/snapshots' "$REPO_ROOT/run/archiveloop" > /dev/null
 
 # All three snapshot entry points (startup, steady state, and the background
@@ -223,7 +226,7 @@ camera_skip_line=$(grep -n -F 'elif [ "$camera_archive_allowed" != true ]' "$arc
 music_sync_line=$(grep -n -F 'if timeout 5 [ -d "${MUSIC_ARCHIVE_MOUNT:-}"' "$archive_loop" | cut -d: -f1)
 [ -n "$camera_skip_line" ] && [ -n "$music_sync_line" ] && [ "$camera_skip_line" -lt "$music_sync_line" ]
 background_snapshot_body=$(sed -n '/^function snapshotloop {$/,/^}$/p' "$archive_loop")
-grep -F "prepare_camera_snapshot '' --connect-after-copy" \
+grep -F "prepare_camera_snapshot '' --connect-after-copy --require-idle" \
   <<< "$background_snapshot_body" > /dev/null
 if grep -F 'connect_usb_drives_to_host' <<< "$background_snapshot_body" > /dev/null
 then

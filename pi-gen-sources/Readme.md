@@ -59,12 +59,12 @@ not contain an image or when an operator wants an independent build.
    ```bash
    git clone --branch arm64 https://github.com/RPi-Distro/pi-gen.git
    cd pi-gen
-   git checkout --detach ca8aeed0ae300c2a89f55ce9617d5f96a27e99e5
+   git checkout --detach ac7da68984dee90bee0e581a3dd2af067ec824bd
    git rev-parse HEAD
    ```
 
    The final command must print
-   `ca8aeed0ae300c2a89f55ce9617d5f96a27e99e5`.
+   `ac7da68984dee90bee0e581a3dd2af067ec824bd`.
 
 3. Follow pi-gen's documentation to install its build dependencies.
 

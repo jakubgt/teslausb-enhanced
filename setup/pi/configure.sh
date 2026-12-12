@@ -108,7 +108,7 @@ function check_archive_configs () {
         rclone)
             check_variable "RCLONE_DRIVE"
             check_variable "RCLONE_PATH"
-            export ARCHIVE_SERVER="8.8.8.8" # since it's a cloud hosted drive we'll just set this to google dns
+            export ARCHIVE_SERVER="$RCLONE_DRIVE:$RCLONE_PATH"
             ;;
         cifs)
             if [ -e /backingfiles/cam_disk.bin ]
@@ -382,6 +382,9 @@ function install_archive_scripts () {
   copy_script setup/pi/envsetup.sh "$install_path"
   copy_script run/archiveloop "$install_path"
   copy_script run/waitforidle "$install_path"
+  copy_script run/recording-watchdog.py "$install_path"
+  copy_script run/preserve-recovery.py "$install_path"
+  copy_script run/archive-inventory.py "$install_path"
   copy_script run/remountfs_rw "$install_path"
   copy_script run/awake_start "$install_path"
   copy_script run/awake_stop "$install_path"
@@ -394,6 +397,14 @@ function install_archive_scripts () {
   copy_script "$archive_module"/connect-archive.sh "$install_path"
   copy_script "$archive_module"/disconnect-archive.sh "$install_path"
   copy_script "$archive_module"/archive-is-reachable.sh "$install_path"
+  if [ "$archive_module" = run/rclone_archive ]
+  then
+    # Probe the candidate backend, even when /root/bin still points at a
+    # different active release. Bash arrays do not survive exec.
+    copy_script "$archive_module"/archive-is-reachable.sh "$CONFIGURE_WORK_DIR"
+    copy_script setup/pi/envsetup.sh "$CONFIGURE_WORK_DIR"
+    copy_script pi-gen-sources/00-teslausb-tweaks/files/teslausb-config-loader.sh "$CONFIGURE_WORK_DIR"
+  fi
   if [ -n "${MUSIC_SHARE_NAME:+x}" ] && grep -E "cifs|nfs" <<< "$archive_module"
   then
     copy_script run/copy-music.sh "$install_path"

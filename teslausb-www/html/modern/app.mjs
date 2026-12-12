@@ -1,6 +1,6 @@
-import {resolveLibrary,validTrash,recordingPage,recordingNeighbors,RECORDINGS_PER_PAGE,escapeHTML as esc,bytesLabel,stampLabel,timeLabel,downloadQuery,CAMERAS} from './model.mjs';
+import {resolveLibrary,buildEvents,validTrash,recordingPage,recordingNeighbors,RECORDINGS_PER_PAGE,escapeHTML as esc,bytesLabel,stampLabel,timeLabel,downloadQuery,CAMERAS} from './model.mjs';
 import {ClipPlayer} from './player.mjs?v=2.0.0';
-import {mountDevice,hasPendingPowerAction} from './device.js';
+import {mountDevice,hasPendingPowerAction,recordingHealthView} from './device.js';
 import {mountFiles,configuredFileDrives} from './files.js';
 import {mountTrash} from './trash.js';
 import {mountConnectionBanner} from './connection.mjs';
@@ -65,7 +65,7 @@ async function navigateClip(direction,{autoplay=false}={}){
 }
 function refreshCardThumbnails(){
   stopCardThumbnails();
-  if(state.page==='recordings'&&!document.hidden&&!state.inFlight&&!state.speedTest&&!hasPendingPowerAction())stopCardThumbnails=mountCardThumbnails($('#clip-grid'),currentPage().items,{api});
+  if(state.page==='recordings'&&!document.hidden&&!state.inFlight&&!state.speedTest&&!moving&&!hasPendingPowerAction())stopCardThumbnails=mountCardThumbnails($('#clip-grid'),currentPage().items,{api});
 }
 function renderGrid(){
   stopCardThumbnails();
@@ -101,13 +101,27 @@ $('#recording-day').onchange=e=>loadLibrary(e.target.value);$('#refresh-recordin
 function updateDayOptions(data){const select=$('#recording-day');select.replaceChildren(new Option(data.selected_day&&state.day==='latest'?'Latest · '+data.selected_day:'Latest available day','latest'));
   const days=[...new Set([...(Array.isArray(data.available_days)?data.available_days:[]),...(state.trash?.restored||[]).map(e=>e.event_time?.slice(0,10))])].filter(x=>/^\d{4}-\d{2}-\d{2}$/.test(x||'')).sort().reverse();for(const day of days)select.add(new Option(day,day));
   if(state.day!=='latest'&&!days.includes(state.day))select.add(new Option(state.day,state.day));select.value=state.day;}
+// Original snapshot aliases still exist after a move. Never reuse an old
+// playlist until the latest Trash state has been applied to all categories.
+function reconcileVisibility(trash){
+  stopCardThumbnails();
+  state.trash=trash;state.trashAvailable=!!trash;
+  $('#trash-count').textContent=trash?.items.length||'';
+  const day=state.library?.selected_day;
+  state.events=trash&&day?buildEvents(state.paths,trash).filter(event=>event.date===day):[];
+  if(!trash){state.paths=[];state.library=null;state.selected.clear();}
+  const next=state.events.find(event=>event.id===player.event?.id);
+  if(!next||next.owned!==player.event?.owned)player.clear();
+  $('#fresh-recording').textContent=stampLabel(state.events[0]?.newest);
+}
 async function loadLibrary(day='latest'){
   if(state.inFlight||state.speedTest){notice(state.speedTest?'Wait for the network test to finish before refreshing footage.':'A recording refresh is already running.');return;}
   state.inFlight=true;stopCardThumbnails();libraryAbort=new AbortController();const saved=player.suspend();updateClipNavigation();const previousDay=state.day;state.day=day;$('#refresh-recordings').disabled=true;$('#recording-day').disabled=true;$('#library-state').textContent='Refreshing the snapshot library…';
+  let verifiedTrash=null;
   try{
     const [libraryResult,trashResult]=await Promise.allSettled([api('/api/v1/videos?'+new URLSearchParams({day}),{signal:libraryAbort.signal}),api('/api/v1/trash',{signal:libraryAbort.signal})]);
-    if(trashResult.status!=='fulfilled'){state.trashAvailable=false;throw new Error('Trash status is unavailable. The library cannot refresh until hidden recordings can be verified.');}
-    let trash;try{trash=validTrash(trashResult.value);}catch(error){state.trashAvailable=false;throw error;}
+    if(trashResult.status!=='fulfilled')throw new Error('Trash status is unavailable. Refresh to verify which recordings can be shown.');
+    const trash=verifiedTrash=validTrash(trashResult.value);
     if(libraryResult.status!=='fulfilled')throw libraryResult.reason;
     const {data,events,selectedDay}=await resolveLibrary(libraryResult.value,trash,day,candidate=>api('/api/v1/videos?'+new URLSearchParams({day:candidate}),{signal:libraryAbort.signal}),candidate=>{$('#library-state').textContent='Checking available recordings for '+candidate+'…';});
     state.trash=trash;state.trashAvailable=true;$('#trash-count').textContent=trash.items.length||'';
@@ -121,7 +135,14 @@ async function loadLibrary(day='latest'){
     $('#library-state').textContent=`${events.length} recordings available${selectedDay?' · '+selectedDay:''}. Latest snapshots are delayed footage, not a live camera feed.`;
     const same=events.find(e=>e.id===saved.id),event=same||events[0];if(state.page==='recordings'&&!document.hidden){if(event)await player.setEvent(event,same?saved:{});else player.clear();}
     renderGrid();
-  }catch(error){state.day=previousDay;$('#recording-day').value=previousDay;$('#library-state').textContent=`Refresh failed: ${error.message}${state.library?' Showing the previous list; it may be out of date.':''}`;if(state.page==='recordings'&&!document.hidden)player.resume();renderGrid();}
+  }catch(error){
+    state.day=previousDay;$('#recording-day').value=previousDay;
+    reconcileVisibility(verifiedTrash);
+    $('#library-state').textContent=`Refresh failed: ${error.message}${state.library?' Showing the previous list; it may be out of date.':''}`;
+    const current=state.events.find(event=>event.id===saved.id);
+    if(current)await player.setEvent(current,{...saved,suspended:state.page!=='recordings'||document.hidden});
+    renderGrid();
+  }
   finally{state.inFlight=false;refreshCardThumbnails();updateClipNavigation();$('#refresh-recordings').disabled=false;$('#recording-day').disabled=false;refreshHealth();}
 }
 
@@ -129,23 +150,34 @@ let healthInFlight=null;
 function refreshHealth(force=false){if(healthInFlight)return healthInFlight;if(document.hidden||(!force&&state.speedTest)||hasPendingPowerAction())return Promise.resolve();healthInFlight=(async()=>{
   const [status,maintenance]=await Promise.allSettled([api('/api/v1/status'),api('/api/v1/maintenance')]);
   if(hasPendingPowerAction())return;
-  if(status.status==='fulfilled'){const s=status.value.status||status.value;$('#connection-status').textContent='USB: '+String(s.camera_drive_state||'unknown');$('#storage-text').textContent=s.free_space!=null?bytesLabel(s.free_space)+' free':'Storage not reported';const alerts=[];
+  const health=maintenance.status==='fulfilled'?maintenance.value.health:null;
+  const recording=recordingHealthView(health),alerts=recording.alerts;
+  $('#recording-health').textContent=recording.summary;
+  if(status.status==='fulfilled'){const s=status.value.status||status.value;$('#connection-status').textContent='USB: '+String(s.camera_drive_state||'unknown');$('#storage-text').textContent=s.free_space!=null&&s.free_space!==''?bytesLabel(s.free_space)+' free':'Storage not reported';
     if(s.encrypted_clips?.detected)alerts.push(s.encrypted_clips.message||'Encrypted recordings detected. Built-in processing is paused.');
     const temp=Number(s.cpu_temp);if(Number.isFinite(temp)&&(temp>1000?temp/1000:temp)>=68)alerts.push('Device temperature is high. Check Device for details.');
-    $('#recording-alert').textContent=alerts.join(' ');$('#recording-alert').hidden=!alerts.length;
-  }else $('#connection-status').textContent='USB: status unavailable';
-  if(maintenance.status==='fulfilled'){const health=maintenance.value.health||{};const snapshot=health.snapshots;$('#fresh-snapshot').textContent=snapshot?.available===true&&snapshot.scan_complete===true&&snapshot.last_completed?.completed_at_utc?new Date(snapshot.last_completed.completed_at_utc).toLocaleString():'Not verified';}
+  }else{$('#connection-status').textContent='USB: status unavailable';$('#storage-text').textContent='Storage not reported';}
+  $('#recording-alert').textContent=alerts.join(' ');$('#recording-alert').hidden=!alerts.length;
+  if(health){const snapshot=health.snapshots;$('#fresh-snapshot').textContent=snapshot?.available===true&&snapshot.scan_complete===true&&snapshot.last_completed?.completed_at_utc?new Date(snapshot.last_completed.completed_at_utc).toLocaleString():'Not verified';}
   else $('#fresh-snapshot').textContent='Unavailable';
 })().finally(()=>{healthInFlight=null;});return healthInFlight;}
 
 let pendingMove=[];
-function confirmMove(events){if(!state.trashAvailable){notice('Trash is unavailable. Refresh the library before deleting recordings.');return;}pendingMove=events.filter(e=>e&&e.group!=='RecentClips');if(!pendingMove.length)return;
+function confirmMove(events){if(state.inFlight||!state.trashAvailable){notice('Wait for a successful library refresh before deleting recordings.');return;}pendingMove=events.filter(e=>e&&e.group!=='RecentClips');if(!pendingMove.length)return;
   $('#move-copy').textContent=`Move ${pendingMove.length} recording${pendingMove.length===1?'':'s'} and all their camera angles to Trash?`;$('#move-progress').textContent='';$('#move-cancel').disabled=false;$('#move-confirm').disabled=false;$('#move-dialog').showModal();}
 $('#bulk-trash').onclick=()=>confirmMove(state.events.filter(e=>state.selected.has(e.id)));
 let moving=false;$('#move-dialog').addEventListener('cancel',e=>{if(moving)e.preventDefault();});
 $('#move-confirm').onclick=async()=>{if(moving)return;moving=true;$('#move-confirm').disabled=true;$('#move-cancel').disabled=true;stopCardThumbnails();player.suspend();let moved=0,error=null,ids=[];
-  try{for(const event of pendingMove){$('#move-progress').textContent=`Keeping a recovery copy: recording ${moved+1} of ${pendingMove.length}…`;const result=await api('/api/v1/trash/move',{method:'POST',body:{event:event.event},timeout:75000});moved++;const movedItem=result.items?.find(item=>item.event===event.event);if(movedItem?.id)ids.push(movedItem.id);}}
-  catch(e){error=e;}
+  try{
+    for(const event of pendingMove){
+      $('#move-progress').textContent=`Keeping a recovery copy: recording ${moved+1} of ${pendingMove.length}…`;
+      const result=validTrash(await api('/api/v1/trash/move',{method:'POST',body:{event:event.event},timeout:75000}));
+      const movedItem=result.items.find(item=>item.event===event.event);
+      if(!movedItem?.id||!result.tombstones.includes(event.event))throw new Error('The device did not confirm this move.');
+      moved++;ids.push(movedItem.id);reconcileVisibility(result);renderGrid();
+    }
+  }
+  catch(e){error=e;reconcileVisibility(null);renderGrid();}
   finally{moving=false;$('#move-dialog').close();state.selected.clear();await loadLibrary(state.day);if(error)notice(`${moved} recordings moved. ${error.message} Refresh Trash to verify the result before retrying.`);else notice(`${moved} recordings moved to Trash. Restore them there within 30 days.`,ids.length?{label:'Undo',run:async()=>{const button=$('#notice-action');button.disabled=true;try{for(let i=0;i<ids.length;i+=20)await api('/api/v1/trash/restore',{method:'POST',body:{ids:ids.slice(i,i+20)}});await loadLibrary(state.day);notice('Recordings restored.');}catch(e){notice('Restore could not finish: '+e.message+' Open Trash to check the result.');}finally{button.disabled=false;}}}:null);}
 };
 
@@ -173,7 +205,7 @@ async function prepareDownload(event,camera){
 window.addEventListener('teslausb:pause-media',()=>{stopCardThumbnails();player.suspend();});
 window.addEventListener('teslausb:power-state',()=>{connection.setPaused();refreshCardThumbnails();updateClipNavigation();});
 window.addEventListener('teslausb:speed-test',e=>{state.speedTest=e.detail?.active===true;$('#refresh-recordings').disabled=state.speedTest||state.inFlight;$('#recording-day').disabled=state.speedTest||state.inFlight;if(state.speedTest)player.suspend();else if(state.page==='recordings'&&!document.hidden&&!state.inFlight)player.resume();refreshCardThumbnails();updateClipNavigation();});
-document.addEventListener('visibilitychange',()=>{if(document.hidden){stopCardThumbnails();player.suspend();libraryAbort?.abort();}else if(state.page==='recordings'&&!state.inFlight&&!state.speedTest){player.resume();refreshCardThumbnails();}});
+document.addEventListener('visibilitychange',()=>{if(document.hidden){stopCardThumbnails();player.suspend();libraryAbort?.abort();}else if(state.page==='recordings'&&!state.inFlight&&!state.speedTest&&!moving){player.resume();refreshCardThumbnails();}});
 window.addEventListener('pagehide',event=>{stopCardThumbnails();clearInterval(healthTimer);if(!event.persisted)connection.destroy();player.suspend();device?.destroy();device=null;files?.destroy();files=null;trashView?.destroy();trashView=null;libraryAbort?.abort();for(const t of downloadTasks)t.controller?.abort();});
 window.addEventListener('pageshow',e=>{if(!e.persisted)return;if(state.page==='recordings'){player.resume();refreshCardThumbnails();}else if(state.page==='device')device=mountDevice($('#device-page'),{api,onNotice:notice});else if(state.page==='files')files=mountFiles($('#files-page'),{api,onNotice:notice,config:state.config});else trashView=mountTrash($('#trash-page'),{api,onNotice:notice,onLibraryChanged:()=>loadLibrary(state.day)});startHealthTimer();});
 

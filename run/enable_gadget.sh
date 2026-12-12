@@ -60,6 +60,23 @@ then
 fi
 readonly gadget_root="$configfs_root/usb_gadget/teslausb"
 
+# Verify the local export while the gadget operation lock is still held.
+# Host attachment is a separate, asynchronous state reported by the UI.
+function verify_web_export () {
+  local root="$1" controller_dir="$2" images="$3" udc image lun=0 file
+  udc=$(cat "$root/UDC") || return 69
+  [[ -n "$udc" && "$udc" != */* && "$udc" != . && "$udc" != .. &&
+     -e "$controller_dir/$udc" && -L "$root/configs/c.1/mass_storage.0" ]] || return 69
+  for image in cam_disk.bin music_disk.bin lightshow_disk.bin boombox_disk.bin
+  do
+    [[ -e "$images/$image" ]] || continue
+    file=$(cat "$root/configs/c.1/mass_storage.0/lun.$lun/file") || return 69
+    [[ "$file" == "$images/$image" ]] || return 69
+    ((++lun))
+  done
+  (( lun > 0 )) || return 69
+}
+
 # USB supports many languages. 0x409 is US English
 readonly lang=0x409
 
@@ -69,6 +86,10 @@ readonly cfg=c
 
 if [ -d "$gadget_root" ]
 then
+  if [[ "${1:-}" == --verify-web ]]
+  then
+    verify_web_export "$gadget_root" /sys/class/udc /backingfiles
+  fi
   echo "already prepared"
   exit 0
 fi
@@ -145,3 +166,7 @@ ln -sf "$gadget_root/functions/mass_storage.0" "$gadget_root/configs/$cfg.1"
 
 # activate
 find /sys/class/udc -type l -printf '%P\n' | head -1 > "$gadget_root/UDC"
+if [[ "${1:-}" == --verify-web ]]
+then
+  verify_web_export "$gadget_root" /sys/class/udc /backingfiles
+fi

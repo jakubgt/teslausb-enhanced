@@ -13,7 +13,11 @@ Use **Camera overview** for small stills from all six angles, or **All cameras**
 for synchronized original videos. This is the latest **completed
 snapshot footage**, not a live connection to Tesla cameras. The screen reports
 the newest listed recording, last verified completed snapshot, and last library
-refresh separately; USB connection alone does not prove active recording.
+refresh separately. **Camera drive** reports recent writes, a quiet drive, or
+unknown activity. A stopped or failed recording service, a deferred snapshot,
+and storage below the cleanup reserve each get a separate warning. The last
+write and service state are also available in **Device → Overview**. Neither
+USB connection nor a write proves a complete camera clip is playable.
 
 Six exterior camera files are supported: Front, Rear, Left repeater, Right
 repeater, Left pillar, and Right pillar. The sample includes all six. Real clips
@@ -25,7 +29,9 @@ copies and skipping dates emptied by Trash. Categories, search, selection, and
 pagination operate within that day. Refresh retains the current recording,
 camera, timeline position, layout, speed, and playback intention when
 the event is still available. Leaving or hiding the viewer releases video
-sources. A failed refresh keeps the previous list and labels it stale.
+sources. If a recording scan fails, the previous list is filtered against fresh
+Trash status and labeled stale. If Trash status is unavailable, playback and
+the list remain hidden until the next successful refresh.
 
 Recent daily footage is browsable by recorded hour, initially the latest hour
 with clips. The hour menu lists only populated hours with clip counts, plus
@@ -141,8 +147,12 @@ their completion remains unverified even if the device responds again.
 
 Device has Overview, Archive, Logs, and Tools panels. Archive includes Sync now,
 pending files/bytes, progress, errors, and a persistent last successful archive
-timestamp. Tools include a cancellable network speed test, Power controls, USB
+timestamp. Sync is disabled when the service reports no configured archive.
+While file totals are being gathered, the progress bar shows preparation
+without a percentage. Tools include a cancellable network speed test, Power controls, USB
 connect/disconnect, USB repair, and SSH help. Playback pauses for the speed test.
+Each USB button requests the state shown on its label, even if another client
+or the archive process has changed the connection in the meantime.
 Storage, temperature, power/throttling, and encrypted-recording alerts are retained.
 
 The Power card groups Reboot and Shut down TeslaUSB. Both require confirmation

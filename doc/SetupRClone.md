@@ -29,6 +29,12 @@ Below are the old instructions in case you want to do things the hard way.
 
 ## Destination checks and retry behavior
 
+Setup loads the candidate configuration and checks its destination using
+the staged rclone probe. Transfers use a download comparison for all files
+and read back the published integrity manifest before cleanup. Plan for
+additional network traffic, time and any download charges. A dry run cannot
+complete an archive. See [archive reliability](ArchiveReliability.md).
+
 Runtime connectivity checks use a shallow, read-only listing of the configured
 `RCLONE_DRIVE:RCLONE_PATH` with its rclone credentials and backend flags. They
 do not ping Google DNS or require the destination to answer ICMP. An empty

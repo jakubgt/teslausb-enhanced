@@ -182,6 +182,26 @@ expect_status 1 bash "$manager" 1
 [ -f "$SNAPSHOTS_ROOT/snap-000002/snap.bin" ] || fail 'empty final marker was treated as a disposable incomplete copy'
 [ ! -s "$CALLS" ] || fail 'empty final marker caused a protected snapshot release'
 
+new_case metadata-only
+snapshot snap-000001 complete
+snapshot snap-000002 complete
+snapshot snap-000003 complete
+printf '0 .metadata_never_index\n24 TeslaCam/SavedClips/E/event.json\n0 TeslaCam/RecentClips/empty.mp4\n' \
+  > "$SNAPSHOTS_ROOT/snap-000002/snap.bin.toc"
+printf '64 TeslaCam/RecentClips/cut-off.mp4' > "$SNAPSHOTS_ROOT/snap-000003/snap.bin.toc"
+expect_status 1 bash "$manager" 1
+[ -f "$SNAPSHOTS_ROOT/snap-000001/snap.bin" ] || fail 'metadata displaced the last recording snapshot'
+[ ! -s "$CALLS" ] || fail 'metadata or truncated inventory authorized rotation'
+
+new_case legacy-recording
+snapshot snap-000001 complete
+snapshot snap-000002 complete
+printf '0 .metadata_never_index\n32 SentryClips/event/front.MP4\n' > "$SNAPSHOTS_ROOT/snap-000002/snap.bin.toc"
+FREE_WHEN_REMAINING=1
+expect_status 0 bash "$manager" 1
+[ ! -e "$SNAPSHOTS_ROOT/snap-000001" ] || fail 'legacy camera-relative inventory did not permit rotation'
+[ -e "$SNAPSHOTS_ROOT/snap-000002" ] || fail 'legacy recording was lost'
+
 new_case preference-and-newest
 snapshot snap-000001 complete
 snapshot snap-000002 complete

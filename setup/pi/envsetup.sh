@@ -274,7 +274,9 @@ function read_setup_variables {
   done
 
   # set defaults for things not set in the config
-  REPO=${REPO:-marcone}
+  # Legacy settings are validated for compatibility. Application upgrades
+  # require an explicit local Enhanced archive and a trusted digest.
+  REPO=${REPO:-jakubgt}
   SNAPSHOTS_ENABLED=${SNAPSHOTS_ENABLED:-true}
   if [ "$SNAPSHOTS_ENABLED" != "true" ]
   then

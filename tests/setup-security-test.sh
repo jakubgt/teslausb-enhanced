@@ -860,8 +860,7 @@ do
 done
 
 # DATA_DRIVE is checked at preflight and twice in the partition script, with
-# the final call immediately before wipefs. Device identification is
-# fail-closed and destructive conversion holds archiveloop's exact flock.
+# the final call immediately before creating a table on a blank disk.
 verify_data_drive_validator="$(
   sed -n '/^function data_drive_path_is_lexically_safe () {$/,/^}$/p' \
     "$repo_root/setup/pi/verify-configuration.sh"
@@ -901,19 +900,22 @@ assert_contains "$envsetup" 'STOP: TESLAUSB_HOSTNAME must be a single 1-63 chara
 # shellcheck disable=SC2016 # Assertions intentionally search literal shell source.
 assert_contains "$partition_script" 'DATA_DRIVE ($DATA_DRIVE) is not a block device.'
 assert_contains "$partition_script" 'unable to identify the disk containing the root filesystem.'
-assert_contains "$partition_script" 'exec {ARCHIVELOOP_LOCK_FD}< /root/bin/archiveloop'
-# shellcheck disable=SC2016 # Assertions intentionally search literal shell source.
-assert_contains "$partition_script" 'flock -n "$ARCHIVELOOP_LOCK_FD"'
+assert_contains "$partition_script" 'STOP: automatic ext4 conversion would erase existing recordings.'
+assert_absent "$partition_script" 'wipefs -af'
+assert_contains "$partition_script" 'wipefs --no-act'
 assert_absent "$partition_script" 'killall archiveloop'
 assert_absent "$setup_script" 'killall archiveloop'
 
-wipe_line="$(grep -n '^[[:space:]]*wipefs -afq' "$partition_script" | cut -d: -f1)"
-[ -n "$wipe_line" ] || fail 'wipefs call not found'
+wipe_line="$(grep -n '^[[:space:]]*parted .*--script mktable gpt' "$partition_script" | cut -d: -f1)"
+[ -n "$wipe_line" ] || fail 'blank-disk partition setup not found'
 previous_noncomment="$(head -n "$((wipe_line - 1))" "$partition_script" | sed '/^[[:space:]]*#/d;/^[[:space:]]*$/d' | tail -n 1)"
 case "$previous_noncomment" in
   *refuse_system_data_drive*) ;;
-  *) fail 'the second DATA_DRIVE safety check is not immediately before wipefs' ;;
+  *) fail 'the second DATA_DRIVE safety check is not immediately before partitioning' ;;
 esac
+guard_line="$(grep -n '^[[:space:]]*require_blank_external_disk ' "$partition_script" | cut -d: -f1)"
+[[ -n "$guard_line" && "$guard_line" -lt "$wipe_line" ]] ||
+  fail 'partition setup does not verify that the disk is blank'
 [ "$(grep -c '^[[:space:]]*refuse_system_data_drive$' "$partition_script")" -ge 2 ] ||
   fail 'partition script lacks two DATA_DRIVE safety calls'
 
@@ -932,9 +934,13 @@ assert_contains "$rc_local" 'teslausb_secure_config "$destination_config"'
 assert_absent "$rc_local" 'config-check.out'
 assert_absent "$rc_local" '/tmp/checksetupconf'
 
-# Downloads are bounded; URL coordinates are checked before interpolation.
+# Third-party downloads remain bounded. First boot and reconfiguration
+# cannot silently switch to a network repository.
 assert_contains "$setup_script" '--connect-timeout 15 --max-time 300'
-assert_contains "$rc_local" '--connect-timeout 15 --max-time 120'
+assert_absent "$rc_local" 'raw.githubusercontent.com'
+assert_absent "$setup_script" '/teslausb/archive/'
+assert_contains "$rc_local" 'export SOURCE_DIR=/usr/local/share/teslausb-source'
+assert_contains "$rc_local" 'STOP: the bundled Enhanced setup is missing.'
 assert_contains "$setup_script" 'validate_source_coordinates || exit 1'
 assert_contains "$rc_local" 'if ! validate_source_coordinates'
 

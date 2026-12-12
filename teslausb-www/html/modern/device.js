@@ -51,20 +51,42 @@ export function archiveDeviceView(system) {
   if (!status && system && Object.keys(system).some(key => key.startsWith('archive_'))) {
     status = Object.fromEntries(Object.entries(system).filter(([key]) => key.startsWith('archive_')).map(([key, value]) => [key.slice(8), value]));
   }
+  if (status?.configured === false) return {available: false, state: 'unconfigured', summary: 'No archive destination configured', message: 'Recordings stay on this device. Configure an archive destination to enable Sync now.'};
   if (!status || status.available === false) return {available: false, summary: 'Archive status is not available yet.', message: status?.message || ''};
   if (Number(status.schema_version) !== 1) return {available: false, summary: 'Archive status format is unsupported.', message: 'Update the service and interface together.'};
-  const count = key => Math.max(0, Number(status[key]) || 0);
+  const count = key => Number.isSafeInteger(Number(status[key])) && Number(status[key]) >= 0 ? Number(status[key]) : 0;
   const pending = count('pending_files'), transferred = count('transferred_files');
   const pendingBytes = count('pending_bytes'), transferredBytes = count('transferred_bytes');
   const state = ['running', 'success', 'error'].includes(status.last_result) ? status.last_result : 'idle';
   const lastSuccess = status.last_successful || status.last_successful_at || status.last_success || (state === 'success' ? status.last_finished : null);
+  const max = pendingBytes + transferredBytes || pending + transferred;
+  const progress = pending + transferred ? `Transferring ${transferred} of ${pending + transferred} files` : max ? 'Transferring recordings' : 'Preparing archive transfer…';
   return {
     available: true, state, pending, transferred, pendingBytes, transferredBytes,
-    summary: {running: `Transferring ${transferred} of ${pending + transferred} files`, success: 'Last archive completed', error: 'Last archive failed', idle: pending ? 'Ready to archive' : 'Nothing pending'}[state],
+    summary: {running: progress, success: 'Last archive completed', error: 'Last archive failed', idle: pending ? 'Ready to archive' : 'Nothing pending'}[state],
     message: String(status.message || ''), lastSuccess, lastFinished: status.last_finished,
     value: pendingBytes + transferredBytes > 0 ? transferredBytes : transferred,
-    max: (pendingBytes + transferredBytes > 0 ? pendingBytes + transferredBytes : pending + transferred) || 1
+    max
   };
+}
+
+// A write is evidence of disk activity, not proof that a complete camera
+// minute can be decoded. Keep service, storage, USB and clip freshness separate.
+export function recordingHealthView(health) {
+  const recording = health?.recording, disk = health?.storage?.backing;
+  const service = ['active', 'stopped', 'failed'].includes(recording?.service) ? recording.service : 'unknown';
+  const age = recording?.write_age_seconds;
+  const verified = recording?.available === true && Number.isFinite(age) && age >= 0 &&
+    typeof recording.last_write_utc === 'string' && timestamp(recording.last_write_utc) !== 'Not reported';
+  const recent = verified && recording.state === 'recent';
+  const quiet = verified && recording.state === 'quiet';
+  const activity = recent ? 'Recent writes' : quiet ? 'No recent writes' : 'Write activity unknown';
+  const lastWrite = verified ? timestamp(recording.last_write_utc) : 'Not verified';
+  const alerts = [];
+  if (service === 'stopped' || service === 'failed') alerts.push(`The recording service has ${service}. Check Device → Diagnostics & logs before relying on new footage.`);
+  if (disk?.below_cleanup_reserve === true) alerts.push('Recording storage is below its cleanup reserve. Review storage and recovery copies in Device.');
+  if (recording?.snapshot_deferred === true) alerts.push('A snapshot was deferred. New footage may take longer to appear.');
+  return {service, activity, lastWrite, alerts, summary: service === 'stopped' || service === 'failed' ? `Service ${service}` : activity};
 }
 
 export function devicePowerAlerts(status) {
@@ -206,26 +228,31 @@ export function mountDevice(container, {api, onNotice = () => {}}) {
     holder.replaceChildren(element('h3', archive.state === 'error' ? 'device-error' : '', archive.summary));
     if (archive.available) {
       const grid = element('div', 'device-archive-stats');
-      grid.append(metric('Pending', `${archive.pending} files`, formatDeviceBytes(archive.pendingBytes)), metric('Transferred', `${archive.transferred} files`, formatDeviceBytes(archive.transferredBytes)), metric('Last successful archive', timestamp(archive.lastSuccess)));
+      const preparing = archive.state === 'running' && !archive.max;
+      if (!preparing) grid.append(metric('Pending', `${archive.pending} files`, formatDeviceBytes(archive.pendingBytes)), metric('Transferred', `${archive.transferred} files`, formatDeviceBytes(archive.transferredBytes)));
+      grid.append(metric('Last successful archive', timestamp(archive.lastSuccess)));
       holder.append(grid);
       if (archive.state === 'running') {
-        const progress = element('progress'); progress.max = archive.max; progress.value = archive.value; progress.setAttribute('aria-label', 'Archive transfer progress'); holder.append(progress);
+        const progress = element('progress');
+        if (archive.max) { progress.max = archive.max; progress.value = archive.value; }
+        progress.setAttribute('aria-label', 'Archive transfer progress'); holder.append(progress);
       }
       if (!archive.lastSuccess && archive.lastFinished) holder.append(element('p', 'device-muted', `Last attempt finished ${timestamp(archive.lastFinished)}. Earlier success is not reported by this service.`));
     }
     if (archive.message) holder.append(element('p', archive.state === 'error' ? 'device-error' : 'device-muted', archive.message));
-    root.querySelector('[data-action="sync"]').disabled = busy || powerPending || archive.state === 'running';
+    root.querySelector('[data-action="sync"]').disabled = busy || powerPending || !status || archive.state === 'running' || archive.state === 'unconfigured';
   }
   function showMaintenance() {
     const health = maintenance?.health;
     const holder = find('health'); holder.replaceChildren();
     if (!health || health.schema_version !== 1) holder.append(element('p', 'device-muted', 'Detailed health is unavailable. Refresh status to try again.'));
     else {
-      const rows = [];
+      const recording = recordingHealthView(health);
+      for (const message of recording.alerts) holder.append(element('p', 'device-alert', message));
+      const rows = [['Recording service', recording.service], ['Camera drive', recording.activity], ['Last write', recording.lastWrite]];
       for (const [key, label] of [['backing', 'Recording storage'], ['mutable', 'Log storage']]) {
         const disk = health.storage?.[key];
         rows.push([label, disk?.available ? `${formatDeviceBytes(disk.free_bytes)} free of ${formatDeviceBytes(disk.total_bytes)}` : 'Not reported']);
-        if (disk?.below_cleanup_reserve === true) holder.append(element('p', 'device-alert', 'Recording storage is below its cleanup reserve. Check snapshot cleanup and archive progress.'));
       }
       const snap = health.snapshots;
       rows.push(['Last completed snapshot', snap?.available && snap.scan_complete ? timestamp(snap.last_completed?.completed_at_utc) : 'Not verified']);
@@ -459,10 +486,11 @@ export function mountDevice(container, {api, onNotice = () => {}}) {
   }
   async function action(id) {
     if (busy || powerPending) return;
+    if (id === 'sync' && (!status || ['unconfigured', 'running'].includes(archiveDeviceView(status).state))) return;
     const isPower = id === 'reboot' || id === 'shutdown';
     const settings = {
       sync: {path: 'sync', message: 'Archive sync requested. Transfer progress will appear when the archive service starts.'},
-      toggle: {path: 'drives/toggle', confirm: status?.drives_active === 'yes' ? 'Disconnect all USB drives? Pause Dashcam in your vehicle first. Recording to these drives stops until they reconnect.' : 'Connect USB drives to the vehicle?', message: 'USB action completed. Checking the actual connection state…'},
+      toggle: {path: status?.drives_active === 'yes' ? 'drives/disconnect' : 'drives/connect', confirm: status?.drives_active === 'yes' ? 'Disconnect all USB drives? Pause Dashcam in your vehicle first. Recording to these drives stops until they reconnect.' : 'Connect USB drives to the vehicle?', message: 'USB request completed. Checking the vehicle connection…'},
       repair: {path: 'drives/repair', confirm: 'Repair the USB connection? Pause Dashcam first. This briefly disconnects every virtual drive while the USB gadget is rebuilt and verified.', message: 'USB gadget rebuilt and verified.'},
       reboot: {path: 'reboot', confirm: 'Reboot TeslaUSB? Pause Dashcam first. Recording access, playback, uploads, and archive work will be interrupted. The device will restart.', message: 'Reboot queued. The device may be unreachable for a moment. Use Refresh status after it returns.'},
       shutdown: {path: 'shutdown', confirm: 'Shut down TeslaUSB? Pause Dashcam first and finish file transfers or archive work. Recording access will stop. Turning the Pi on again requires a power cycle; this page cannot turn it back on. Continue?', message: 'Shutdown queued. Wait for the Pi to finish shutting down before disconnecting power. Turning it on again requires a power cycle.'}
@@ -475,12 +503,16 @@ export function mountDevice(container, {api, onNotice = () => {}}) {
     if (id !== 'sync') window.dispatchEvent(new CustomEvent('teslausb:pause-media'));
     const key = isPower ? 'power-status' : id === 'sync' ? 'sync-status' : 'action-status'; say(key, 'Request in progress…');
     try {
-      const result = await request(`/api/v1/actions/${settings.path}`, {method: 'POST', headers: {'X-TeslaUSB-Request': '1'}}, id === 'repair' ? 60000 : 30000);
+      const result = await request(`/api/v1/actions/${settings.path}`, {method: 'POST', headers: {'X-TeslaUSB-Request': '1'}}, id === 'repair' || id === 'toggle' ? 60000 : 30000);
       if (result?.ok === false) throw new Error(result.error || 'The device rejected the action.');
       if (isPower && pendingPowerAction) pendingPowerAction = {message: settings.message, error: false};
       if (destroyed) return;
       say(key, settings.message); onNotice(settings.message);
-      if (!isPower) await refresh();
+      if (!isPower) {
+        // A refresh started before the request may describe the old state.
+        if (refreshing) await refreshing;
+        await refresh();
+      }
       else { status = null; maintenance = null; showStatus(); showMaintenance(); say('status', `${id === 'shutdown' ? 'Shutdown' : 'Reboot'} requested. Current device status is unknown until refreshed.`); }
     } catch (error) { const message = `Action could not be confirmed: ${error.message}. Refresh status before retrying.`; if (isPower && pendingPowerAction) pendingPowerAction = {message, error: true}; if (!destroyed) { say(key, message, true); if (isPower) { status = null; maintenance = null; showStatus(); showMaintenance(); say('status', 'Power-action result is unknown. Use Refresh status to check the connection before retrying.', true); } } }
     finally { busy = false; if (!destroyed) updateBusy(); }

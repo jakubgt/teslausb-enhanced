@@ -31,6 +31,12 @@ SHARED_WARNING = (
 HEALTH_LOG_BYTES = 256 * 1024
 MAX_HEALTH_BYTES = 65536
 MAX_HEALTH_ENTRIES = 4096
+# Keep in sync with manage_free_space.sh. Legacy inventories are relative
+# to TeslaCam, current ones to the volume root. Ignore incomplete final lines.
+TOC_PREFIX_BYTES = 4096
+TOC_VIDEO = re.compile(
+    rb"^[1-9][0-9]* (?:TeslaCam/)?(?:RecentClips|SavedClips|SentryClips|TeslaTrackMode)/"
+    rb"(?:[^/\n]+/)?[^/\n]+\.[mM][pP]4\n", re.MULTILINE)
 RECOVERY_NOTE = "Shared reflink extents may be counted more than once; this is not reclaimable space."
 LOGS = {
     "diagnostics": ("/tmp/diagnostics.txt", "diagnostics.txt"),
@@ -486,6 +492,9 @@ def health_defaults():
                     "mutable": dict(filesystem),
                     "live_camera": {"available": False, "reason": "not_inspected"}},
         "read_only": {"root": None, "boot": None},
+        "recording": {"available": False, "service": "unknown", "state": "unavailable",
+                      "last_write_utc": None, "write_age_seconds": None,
+                      "snapshot_deferred": False},
         "snapshots": {"available": False, "scan_complete": False,
                       "completed_count": None, "last_completed": None},
         "cleanup": {"available": False, "evidence": "unavailable",
@@ -539,6 +548,20 @@ class HealthReader(LogReader):
                 or info.st_nlink != 1 or info.st_mode & 0o022):
             raise LogUnavailable()
         return info
+
+    def toc_has_recording(self, fd, toc):
+        # Only inspect the previously checked inventory, never the image or
+        # any filename in it. A metadata-only TOC is not recording evidence.
+        file_fd = os.open("snap.bin.toc", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        try:
+            if os.fstat(file_fd) != toc:
+                raise LogUnavailable()
+            data = os.read(file_fd, TOC_PREFIX_BYTES)
+            if len(data) != min(toc.st_size, TOC_PREFIX_BYTES):
+                raise LogUnavailable()
+            return TOC_VIDEO.search(data) is not None
+        finally:
+            os.close(file_fd)
 
     def small_file(self, fd, name, limit):
         file_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
@@ -595,6 +618,8 @@ def completed_snapshots(reader):
                     toc = reader.regular_info(child, "snap.bin.toc")
                 except FileNotFoundError:
                     continue  # An in-progress .toc_ is not completion evidence.
+                if toc.st_size == 0 or not reader.toc_has_recording(child, toc):
+                    continue
                 count += 1
                 if newest is None or entry.name > newest["name"]:
                     newest = {"name": entry.name, "completed_at_utc": utc_timestamp(toc.st_mtime),
@@ -642,6 +667,47 @@ def clock_health(reader):
         raise LogUnavailable()
     result.update(available=True, state=value["state"],
                   age_seconds=round(time.monotonic() - value["uptime_seconds"], 1))
+    return result
+
+
+def recording_health(reader):
+    result = health_defaults()["recording"]
+    try:
+        query = subprocess.run(
+            ["/usr/bin/systemctl", "show", "teslausb.service", "--property=ActiveState", "--value"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=1, check=False, env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
+        if query.returncode == 0:
+            result["service"] = {b"active": "active", b"failed": "failed",
+                                 b"inactive": "stopped"}.get(query.stdout.strip(), "unknown")
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if result["service"] in ("stopped", "failed"):
+        return result
+    try:
+        with reader.directory("/run/teslausb") as fd:
+            try:
+                reader.regular_info(fd, "snapshot-deferred")
+                result["snapshot_deferred"] = True
+            except FileNotFoundError:
+                pass
+            sample = json.loads(reader.small_file(fd, "usb-writes.json", 1024))
+        now = time.monotonic()
+        if (type(sample) is not dict or type(sample.get("observed")) not in (int, float)
+                or not 0 <= now - sample["observed"] <= 35
+                or type(sample.get("observing")) is not bool):
+            return result
+        last = sample.get("last_write")
+        if last is not None:
+            if type(last) not in (int, float) or not 0 <= last <= sample["observed"]:
+                return result
+            age = int(now - last)
+            result.update(last_write_utc=utc_timestamp(time.time() - age), write_age_seconds=age)
+        if sample["observing"]:
+            result.update(available=True, state="unknown" if last is None else
+                          "recent" if now - last < 120 else "quiet")
+    except (OSError, LogUnavailable, ValueError, TypeError):
+        pass
     return result
 
 
@@ -697,6 +763,7 @@ def collect_health(reader=None):
              (result["storage"], "mutable", lambda: filesystem_health(reader, "/mutable")),
              (result, "snapshots", lambda: completed_snapshots(reader)),
              (result, "clock", lambda: clock_health(reader)),
+             (result, "recording", lambda: recording_health(reader)),
              (result, "recovery", lambda: recovery_inventory(reader)))
     for target, key, collect in tasks:
         try:
@@ -770,9 +837,16 @@ def valid_health(value):
                 or not keys(value["read_only"], ("root", "boot"))
                 or any(not flag(item) for item in value["read_only"].values())):
             return False
-        for name in ("snapshots", "cleanup", "clock", "recovery"):
+        for name in ("snapshots", "cleanup", "clock", "recovery", "recording"):
             if not keys(value[name], defaults[name]) or type(value[name]["available"]) is not bool:
                 return False
+        activity = value["recording"]
+        if (activity["service"] not in ("active", "stopped", "failed", "unknown")
+                or activity["state"] not in ("recent", "quiet", "unknown", "unavailable")
+                or not stamp(activity["last_write_utc"])
+                or not number(activity["write_age_seconds"])
+                or type(activity["snapshot_deferred"]) is not bool):
+            return False
         snapshots = value["snapshots"]
         latest = snapshots["last_completed"]
         if (type(snapshots["scan_complete"]) is not bool or not number(snapshots["completed_count"])

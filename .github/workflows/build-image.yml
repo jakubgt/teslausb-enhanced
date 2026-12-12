@@ -28,12 +28,12 @@ jobs:
       run:
         shell: bash
     env:
-      PI_GEN_COMMIT: ca8aeed0ae300c2a89f55ce9617d5f96a27e99e5
+      PI_GEN_COMMIT: ac7da68984dee90bee0e581a3dd2af067ec824bd
       RELEASE_TAG: ${{ inputs.release_tag || '' }}
 
     steps:
       - name: Check out repository history
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false

@@ -94,6 +94,13 @@ function add_drive () {
   then
     return
   fi
+  local observed
+  if [ -L "$filename" ] || { [ -e "$filename" ] &&
+      { ! observed=$(image_identity "$filename") || [ "${approved_images[$filename]:-}" != "$observed" ]; }; }
+  then
+    log_progress "STOP: $filename changed during setup. No replacement was authorized."
+    return 1
+  fi
 
   if [ "$size" -eq "0" ]
   then
@@ -104,18 +111,21 @@ function add_drive () {
   fi
 
   log_progress "Allocating ${size}K for $filename..."
-  truncate --size="$size"K "$filename"
+  # Build beside the current image. A failed format must not leave a sparse,
+  # unformatted file that passes the next boot's size check.
+  temporary_image=$(mktemp -- "${filename}.new.XXXXXXXX")
+  truncate --size="$size"K "$temporary_image"
   if [ "$useexfat" = true  ]
   then
-    echo "type=7" | sfdisk "$filename" > /dev/null
+    echo "type=7" | sfdisk "$temporary_image" > /dev/null
   else
-    echo "type=c" | sfdisk "$filename" > /dev/null
+    echo "type=c" | sfdisk "$temporary_image" > /dev/null
   fi
 
   local partition_offset
-  partition_offset=$(first_partition_offset "$filename")
+  partition_offset=$(first_partition_offset "$temporary_image")
 
-  loopdev=$(losetup_find_show -o "$partition_offset" "$filename")
+  loopdev=$(losetup_find_show -o "$partition_offset" "$temporary_image")
   log_progress "Creating filesystem with label '$label'"
   if [ "$useexfat" = true  ]
   then
@@ -124,7 +134,19 @@ function add_drive () {
     mkfs.vfat "$loopdev" -F 32 -n "$label"
   fi
   losetup -d "$loopdev"
-
+  loopdev=
+  sync -f -- "$temporary_image"
+  if [ -n "${approved_images[$filename]:-}" ]
+  then
+    [ "$(image_identity "$filename")" = "${approved_images[$filename]}" ] || return 1
+    mv -Tf -- "$temporary_image" "$filename"
+  else
+    # Link without replacement, even if a file appeared during creation.
+    ln -T -- "$temporary_image" "$filename"
+    unlink -- "$temporary_image"
+  fi
+  sync -f -- "$BACKINGFILES_MOUNTPOINT"
+  temporary_image=
 
   if [ ! -e "$mountpoint" ]
   then
@@ -166,20 +188,84 @@ function image_size_kb () {
   echo $(($(stat --printf="%s" "$1")/1024))
 }
 
+function image_identity () {
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  stat -c '%d:%i:%s:%Y' -- "$1"
+}
+
+function approve_image_change () {
+  local file="$1" size="$2" identity answer
+  if [ -L "$file" ] || { [ -e "$file" ] && [ ! -f "$file" ]; }
+  then
+    log_progress "STOP: $file is not a regular drive image."
+    return 1
+  fi
+  if [ ! -e "$file" ] || image_matches_params "$file" "$size"
+  then
+    return 0
+  fi
+  if [ "${TESLAUSB_TRANSACTIONAL_UPGRADE:-0}" = 1 ] || [ ! -t 0 ]
+  then
+    log_progress "STOP: changing $file would erase its contents. Restore the prior size or back up the drive and run setup interactively."
+    return 1
+  fi
+  identity=$(image_identity "$file") || return 1
+  read -r -p "This erases all data on $file. Type ERASE to continue: " answer || return 1
+  [ "$answer" = ERASE ] || return 1
+  approved_images[$file]="$identity"
+}
+
 function release_all_images () {
-  systemctl stop teslausb || true
-  /root/bin/disable_gadget.sh || true
-  umount -d /mnt/cam || true
-  umount -d /mnt/music || true
-  umount -d /mnt/lightshow || true
-  umount -d /mnt/boombox || true
-  umount -d /backingfiles/snapshots/snap*/mnt || true
+  local state status=0 mounts target loops configfs_root file
+  local lock_dir=/run/teslausb lock_file=/run/teslausb/gadget-operation.lock
+  state=$(systemctl show teslausb.service --property=LoadState --value) || [ "$state" = not-found ] || return 1
+  case "$state" in
+    not-found) ;;
+    loaded)
+      systemctl stop teslausb.service || return 1
+      [ "$(systemctl show teslausb.service --property=ActiveState --value)" = inactive ] || return 1
+      ;;
+    *) return 1 ;;
+  esac
+  # Take the same locks, in the same order, as guarded_snapshot.sh.
+  SNAPSHOTS_ROOT="$BACKINGFILES_MOUNTPOINT/snapshots"
+  source /root/bin/snapshot_lock.sh || return 1
+  acquire_snapshot_lock || return 1
+  [[ ! -L "$lock_dir" && ! -L "$lock_file" && ( ! -e "$lock_file" || -f "$lock_file" ) ]] || return 1
+  install -d -m 0700 -- "$lock_dir" || return 1
+  exec 9> "$lock_file" || return 1
+  chmod 0600 -- "$lock_file" || return 1
+  flock -w 30 9 || return 1
+  TESLAUSB_GADGET_LOCK_HELD=1 /root/bin/disable_gadget.sh || status=$?
+  [ "$status" = 0 ] || [ "$status" = 2 ] || return 1
+  configfs_root=$(findmnt -o TARGET -n configfs) || return 1
+  [ -n "$configfs_root" ] && [ ! -d "$configfs_root/usb_gadget/teslausb" ] &&
+    [ ! -d /sys/module/g_mass_storage ] || return 1
+  mounts=$(findmnt --kernel --raw --noheadings --output TARGET) || return 1
+  [ -n "$mounts" ] || return 1
+  while IFS= read -r target
+  do
+    case "$target" in
+      /mnt/cam|/mnt/music|/mnt/lightshow|/mnt/boombox)
+        umount -d -- "$target" || return 1 ;;
+    esac
+  done <<< "$mounts"
+  for file in "$CAM_DISK_FILE_NAME" "$MUSIC_DISK_FILE_NAME" "$LIGHTSHOW_DISK_FILE_NAME" "$BOOMBOX_DISK_FILE_NAME"
+  do
+    [ -e "$file" ] || continue
+    loops=$(losetup --noheadings --output NAME --associated "$file") || return 1
+    [ -z "$loops" ] || return 1
+  done
 }
 
 function image_matches_params () {
   local image_file="$1"
   local requested_image_size="$2"
 
+  if [ -L "$image_file" ] || { [ -e "$image_file" ] && [ ! -f "$image_file" ]; }
+  then
+    return 1
+  fi
   if [ "$requested_image_size" -gt 0 ]
   then
     if [ -e "$image_file" ]
@@ -295,34 +381,28 @@ then
   log_progress "Adjusted sizes to ${CAM_DISK_SIZE}K / ${MUSIC_DISK_SIZE}K / ${LIGHTSHOW_DISK_SIZE}K / ${BOOMBOX_DISK_SIZE}K"
 fi
 
-# if we get here, one or more of the images need to be created, deleted or updated, and there should be
-# enough space to do so, possibly requiring deleting some or all of the snapshots to free up space first.
-
-# TODO: resize images where possible, instead of recreating them
-if [ -e "$CAM_DISK_FILE_NAME" ] || [ -e "$MUSIC_DISK_FILE_NAME" ] || [ -e "$LIGHTSHOW_DISK_FILE_NAME" ] || [ -e "$BOOMBOX_DISK_FILE_NAME" ] || [ -e "$BACKINGFILES_MOUNTPOINT/snapshots" ]
+# Check every final size before changing any of the drives. An automatic
+# adjustment to make room for music must not silently reformat the camera.
+declare -A approved_images=()
+approve_image_change "$CAM_DISK_FILE_NAME" "$CAM_DISK_SIZE"
+approve_image_change "$MUSIC_DISK_FILE_NAME" "$MUSIC_DISK_SIZE"
+approve_image_change "$LIGHTSHOW_DISK_FILE_NAME" "$LIGHTSHOW_DISK_SIZE"
+approve_image_change "$BOOMBOX_DISK_FILE_NAME" "$BOOMBOX_DISK_SIZE"
+if ! release_all_images
 then
-  if [ -t 0 ]
-  then
-    read -r -p 'Delete and recreate drives? (yes/cancel)' answer
-    case ${answer:0:1} in
-      y|Y )
-      ;;
-      * )
-        log_progress "aborting"
-        exit 1
-      ;;
-    esac
-  fi
+  log_progress "STOP: unable to verify that the recorder and all drives are detached. No drive images were changed."
+  exit 1
 fi
 
-# shut down everything that might be using any of the drive images
-release_all_images
+loopdev=
+temporary_image=
+function cleanup_new_image () {
+  if [ -n "${loopdev:-}" ]; then losetup -d "$loopdev" || return 1; fi
+  if [ -n "${temporary_image:-}" ]; then rm -f -- "$temporary_image"; fi
+}
+trap cleanup_new_image EXIT
 
 add_drive "cam" "CAM" "$CAM_DISK_SIZE" "$CAM_DISK_FILE_NAME" "$USE_EXFAT"
-if [ "$CAM_DISK_SIZE" -eq 0 ]
-then
-  rm -rf "$BACKINGFILES_MOUNTPOINT/snapshots" &> /dev/null
-fi
 
 add_drive "music" "MUSIC" "$MUSIC_DISK_SIZE" "$MUSIC_DISK_FILE_NAME" "$USE_EXFAT"
 
