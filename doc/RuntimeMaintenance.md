@@ -255,8 +255,8 @@ is still required.
    the roughly hourly snapshot cycle. Include at least one longer normal
    recording session; do not operate the dashboard while driving.
 4. When natural low-space cleanup occurs, look for `Snapshot deferred` while it
-   is busy and `USB recording restored; finishing immutable snapshot processing`
-   after a successful snapshot copy. Compare clip continuity across that period.
+   is busy and `Local USB drive export verified` after a snapshot copy. Check
+   the subsequent USB monitor entries and compare clip continuity across that period.
    Do not fill the card with dummy files to force this test.
 5. Confirm oldest snapshot removal and newer snapshots/recordings continuing.
    Look for the new `released snapshot ... at <UTC>` marker, not merely the
@@ -277,5 +277,3 @@ is still required.
 - A future signed, checksum-verified runtime-update package with rollback would
   make deployment of this fork simpler. Do not use a generic upstream
   update command unless replacing this fork's behavior is intentional.
-- Build and verify the exact rc.5 image only after source validation; record a
-  physical Pi/car test of those exact bytes before treating it as hardware-tested.
