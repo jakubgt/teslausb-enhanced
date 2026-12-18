@@ -304,11 +304,16 @@ esac
 # Publish status while the live filesystem is mounted. The detector reads only
 # directory entries and never opens EncryptedClips content.
 status_roots=("$cam_mount/TeslaCam" "$mutable_teslacam")
-latest_snapshot=$(find "$snapshots_root" -mindepth 2 -maxdepth 2 \
-  -type l -name mnt -printf '%p\n' 2> /dev/null | LC_ALL=C sort | tail -n 1)
-if [ -n "$latest_snapshot" ]
+# The archive loop refreshes historical status after reconnecting. A stale
+# autofs key can take seconds to time out, so keep it off the USB startup path.
+if [ "$connect_after_copy" = false ]
 then
-  status_roots+=("$latest_snapshot/TeslaCam")
+  latest_snapshot=$(find "$snapshots_root" -mindepth 2 -maxdepth 2 \
+    -type l -name mnt -printf '%p\n' 2> /dev/null | LC_ALL=C sort | tail -n 1)
+  if [ -n "$latest_snapshot" ]
+  then
+    status_roots+=("$latest_snapshot/TeslaCam")
+  fi
 fi
 if [ -x "$detector" ] &&
    ! "$detector" --status-file "$status_file" "${status_roots[@]}" > /dev/null

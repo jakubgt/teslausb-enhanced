@@ -40,7 +40,7 @@ See the [changelog](CHANGELOG.md) for details.
 
 | Item | Status |
 | --- | --- |
-| Source version | **2.1.1** |
+| Source version | **2.1.2** |
 | Image release | [**v2.1.1 — official release**](https://github.com/jakubgt/teslausb-enhanced/releases/tag/v2.1.1) |
 | Primary hardware | Raspberry Pi Zero 2 W |
 | Operating system | 64-bit Raspberry Pi OS Lite, Debian Trixie, arm64 |

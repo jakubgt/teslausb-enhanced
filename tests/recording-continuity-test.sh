@@ -141,4 +141,37 @@ printf 'SavedClips/event/missing.mp4\n' > "$fixture/candidates"
 if bash "$repo/run/detect_encrypted_clips.sh" --prune-archive-list "$fixture/candidates" \
     --archive-root "$fixture/root" 2>/dev/null; then exit 1; fi
 
+# A low/unknown reserve defers the startup copy without delaying USB. Any
+# later attempt must still take the regular idle guard.
+eval "$(sed -n '/^function prepare_camera_snapshot () {$/,/^}$/p' "$archive_loop" |
+  sed -e "s@/run/teslausb/snapshot-deferred@$fixture/deferred@g" \
+      -e 's@/root/bin/guarded_snapshot.sh@fake_guard@g')"
+# shellcheck disable=SC2317,SC2329
+function fake_guard { printf '%s\n' "$*" >> "$TEST_DIR/calls"; }
+# shellcheck disable=SC2317,SC2329
+function update_encrypted_clip_status { :; }
+: > "$fixture/calls"
+result=0
+prepare_camera_snapshot nofsck --connect-after-copy || result=$?
+[ "$result" = 99 ] && [ -f "$fixture/deferred" ] || exit 1
+[ "$(<"$fixture/calls")" = inventory ]
+prepare_camera_snapshot '' --connect-after-copy --require-idle
+[ ! -e "$fixture/deferred" ]
+grep -qx -- '--connect-after-copy --require-idle' "$fixture/calls"
+# shellcheck disable=SC2317,SC2329
+function archive_inventory { [ "$*" = check-reserve ]; }
+prepare_camera_snapshot nofsck --connect-after-copy
+grep -qx -- '--connect-after-copy nofsck' "$fixture/calls"
+
+# A failed local binding can never be reported as a successful connection.
+eval "$(sed -n '/^function connect_usb_drives_to_host() {$/,/^}$/p' "$archive_loop" |
+  sed 's@/root/bin/enable_gadget.sh@fake_enable@g')"
+# shellcheck disable=SC2317,SC2329
+function fake_enable { return 69; }
+result=0
+connect_usb_drives_to_host || result=$?
+[ "$result" = 69 ]
+grep -q 'USB drive export failed verification' "$LOG_FILE"
+if grep -q 'Local USB drive export verified' "$LOG_FILE"; then exit 1; fi
+
 printf 'recording continuity and archive failure tests passed\n'

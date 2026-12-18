@@ -45,9 +45,15 @@ helper="$TEST_TMP/mountoptsforimage"
 printf '%s\n' '#!/bin/sh' 'printf "%s\n" "vfat utf8,umask=000,offset=1048576,time_offset=-420"' > "$helper"
 chmod +x "$helper"
 
-touch "$backingfiles/music_disk.bin"
+truncate -s 2M "$backingfiles/music_disk.bin"
 actual=$(BACKINGFILES_ROOT="$backingfiles" MOUNTOPTSFORIMAGE="$helper" sh "$REPO_ROOT/run/auto.www" Music)
 expected="-fstype=vfat,rw,utf8,umask=000,offset=1048576,time_offset=-420 :$backingfiles/music_disk.bin"
+assert_equal "$expected" "$actual"
+assert_equal "$expected" "$(cat "$backingfiles/music_disk.bin.opts")"
+
+# An interrupted write to the web map is recoverable as well.
+: > "$backingfiles/music_disk.bin.opts"
+actual=$(BACKINGFILES_ROOT="$backingfiles" MOUNTOPTSFORIMAGE="$helper" sh "$REPO_ROOT/run/auto.www" Music)
 assert_equal "$expected" "$actual"
 assert_equal "$expected" "$(cat "$backingfiles/music_disk.bin.opts")"
 
@@ -72,12 +78,100 @@ printf '%s\n' '#!/bin/sh' 'printf "%s\n" "vfat utf8,umask=000,offset=1048576,tim
 snapdir="$backingfiles/snapshots/snap-000001"
 snapshot_mount_root="$TEST_TMP/snapshot-mounts"
 mkdir -p "$snapdir/mnt" "$snapshot_mount_root"
-touch "$snapdir/snap.bin"
+truncate -s 2M "$snapdir/snap.bin"
 actual=$(BACKINGFILES_ROOT="$backingfiles" SNAPSHOT_MOUNT_ROOT="$snapshot_mount_root" MOUNTOPTSFORIMAGE="$helper" sh "$REPO_ROOT/run/auto.teslausb" snap-000001)
 expected="-fstype=vfat,ro,utf8,umask=000,offset=1048576,time_offset=-420 :$snapdir/snap.bin"
 assert_equal "$expected" "$actual"
 assert_equal "$expected" "$(cat "$snapdir/snap.bin.opts")"
 [ -L "$snapdir/mnt" ] || fail "auto.teslausb did not convert the mountpoint to a symlink"
 assert_equal "$snapshot_mount_root/snap-000001" "$(readlink "$snapdir/mnt")"
+
+cache="$snapdir/snap.bin.opts"
+function lookup {
+  BACKINGFILES_ROOT="$backingfiles" SNAPSHOT_MOUNT_ROOT="$snapshot_mount_root" \
+    MOUNTOPTSFORIMAGE="$helper" RELEASE_SNAPSHOT="$fakebin/release" \
+    sh "$REPO_ROOT/run/auto.teslausb" "$@"
+}
+
+function expect_failure {
+  if lookup "$@" > "$TEST_TMP/result"
+  then
+    fail "unexpected successful lookup of $*"
+  fi
+  [ ! -s "$TEST_TMP/result" ] || fail "failed lookup printed a map entry"
+}
+
+function expect_repair {
+  assert_equal "$expected" "$(lookup snap-000001)"
+  printf '%s\n' "$expected" | cmp - "$cache" || fail "bad map was not replaced"
+}
+
+# Interrupted snapshots may have no convenience link and two empty sidecars.
+rm "$snapdir/mnt"
+: > "$snapdir/snap.bin.toc_"
+: > "$cache"
+expect_repair
+[[ -f "$snapdir/snap.bin.toc_" && ! -s "$snapdir/snap.bin.toc_" ]] || fail "lookup changed the partial index"
+printf '%s' "$expected" > "$cache" # missing final newline
+expect_repair
+printf '%s\n' "$expected" 'another entry' > "$cache"
+expect_repair
+printf '%s\0\n' "$expected" > "$cache"
+expect_repair
+for invalid in \
+  "${expected%,*}" \
+  "${expected/,ro,/,rw,}" \
+  "${expected/utf8/utf8,exec}" \
+  "${expected/1048576/513}" \
+  "${expected/1048576/2097152}" \
+  "${expected/snap-000001/snap-000002}"
+do
+  printf '%s\n' "$invalid" > "$cache"
+  expect_repair
+done
+
+printf '%s\n' '#!/bin/sh' 'exit 1' > "$helper"
+for legacy in \
+  "vfat,ro,utf8,noauto,users,umask=000,offset=1048576" \
+  "exfat,ro,umask=000,offset=1048576" \
+  "exfat,ro,umask=000,offset=1048576,time_offset=330" \
+  "vfat,ro,utf8,umask=000,offset=1048576,time_offset=-480"
+do
+  entry="-fstype=$legacy :$snapdir/snap.bin"
+  printf '%s\n' "$entry" > "$cache"
+  assert_equal "$entry" "$(lookup snap-000001)"
+done
+
+# Neither a failed probe nor a failed write may emit a map or replace the
+# previous file. An untrusted path cannot be smuggled in by a probe either.
+printf 'truncated\n' > "$cache"
+expect_failure snap-000001
+printf '%s\n' '#!/bin/sh' 'echo "vfat utf8,umask=000,offset=1048576 :/other"' > "$helper"
+expect_failure snap-000001
+printf '%s\n' '#!/bin/sh' 'echo "vfat utf8,umask=000,offset=1048576,time_offset=-420"' > "$helper"
+printf '%s\n' '#!/bin/sh' 'exit 1' > "$fakebin/sync"
+chmod +x "$fakebin/sync"
+PATH="$fakebin:$PATH" expect_failure snap-000001
+assert_equal "truncated" "$(cat "$cache")"
+if compgen -G "$cache.tmp.*" > /dev/null
+then
+  fail "failed update left a temporary map file"
+fi
+expect_repair
+
+# A lookup may not release a missing image or follow a link to other data.
+printf '%s\n' '#!/bin/sh' "touch '$TEST_TMP/released'" > "$fakebin/release"
+chmod +x "$fakebin/release"
+expect_failure snap-000001 extra
+expect_failure snap-000001/../snap-000001
+expect_failure snap-000002
+ln -s "$snapdir" "$backingfiles/snapshots/snap-000003"
+expect_failure snap-000003
+rm "$cache"
+ln -s "$snapdir/snap.bin" "$cache"
+expect_failure snap-000001
+[ -L "$cache" ] || fail "lookup changed a symlink"
+[ ! -e "$TEST_TMP/released" ] || fail "lookup tried to release a snapshot"
+[ "$(stat -c %s "$snapdir/snap.bin")" = 2097152 ] || fail "lookup changed the image"
 
 echo "mount helper tests passed"

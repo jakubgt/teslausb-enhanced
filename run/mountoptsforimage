@@ -1,14 +1,79 @@
 #!/bin/bash -eu
 
+set -euo pipefail
+export LC_ALL=C
+
+# Match only the formats emitted by this helper and the older fstab-based
+# maps. Keep the recorded timezone (including legacy entries without one).
+function valid_map {
+  local line=$1 fields pattern
+  [[ "$line" == *" :$image" ]] || return 1
+  fields=${line%" :$image"}
+  pattern="^-fstype=(vfat,$mode,utf8,(noauto,users,)?umask=000,|exfat,$mode,(noauto,users,)?umask=000,|ext[234],$mode,)"
+  pattern+='offset=([1-9][0-9]{0,17})(,time_offset=[+-]?([0-9]{1,4}))?$'
+  [[ "$fields" =~ $pattern ]] || return 1
+  local offset=${BASH_REMATCH[4]} minutes=${BASH_REMATCH[6]:-0}
+  (( offset % 512 == 0 && offset < image_size && 10#$minutes <= 1440 ))
+}
+
+function read_cache {
+  local size line
+  size=$(stat -c %s -- "$cache") || return 1
+  (( size > 0 && size <= 4096 )) || return 1
+  IFS= read -r -n 4096 line < "$cache" || return 1
+  # Exactly one newline-terminated record, with no hidden NULs or extra lines.
+  (( ${#line} + 1 == size )) || return 1
+  valid_map "$line" || return 1
+  printf '%s\n' "$line"
+}
+
+if [[ "${1:-}" == --map ]]
+then
+  [[ $# == 3 ]] || exit 1
+  mode=$2
+  image=$3
+  [[ "$mode" == ro || "$mode" == rw ]] || exit 1
+  [[ "$image" =~ ^/[a-zA-Z0-9_./-]+$ && -f "$image" && ! -L "$image" && -r "$image" ]] || exit 1
+  image_size=$(stat -c %s -- "$image")
+  cache="$image.opts"
+  [[ ! -L "$cache" && ( ! -e "$cache" || -f "$cache" ) ]] || exit 1
+  if [[ -f "$cache" ]] && read_cache
+  then
+    exit 0
+  fi
+
+  # A power cut may leave an empty or truncated .opts next to a good image.
+  # Never publish a partial probe result, or return unvalidated cache bytes.
+  probe="${MOUNTOPTSFORIMAGE:-$0}"
+  options=$("$probe" "$image")
+  [[ "$options" =~ ^[[:alnum:]]+\ [^[:space:]]+$ ]] || exit 1
+  line="-fstype=${options/ /,$mode,} :$image"
+  valid_map "$line" || exit 1
+  tmpfile=$(mktemp "$cache.tmp.XXXXXX")
+  trap 'rm -f -- "$tmpfile"' EXIT
+  trap 'exit 1' HUP INT TERM
+  printf '%s\n' "$line" > "$tmpfile"
+  sync -- "$tmpfile"
+  mv -Tf -- "$tmpfile" "$cache"
+  trap - EXIT HUP INT TERM
+  printf '%s\n' "$line"
+  exit 0
+fi
+
+[[ $# == 1 ]] || exit 1
 source="$1"
 
-read -r offset <<<"$(sfdisk -l -q -o START "$source" | tail -1)"
+start=$(sfdisk -l -q -o START "$source" | tail -n 1)
+[[ "$start" =~ ^[[:space:]]*([0-9]{1,16})[[:space:]]*$ ]] || exit 1
+offset=$((10#${BASH_REMATCH[1]} * 512))
+(( offset > 0 )) || exit 1
 
 # Use blkid to identify the filesystem, since the
 # partition type might not match the actual filesystem.
-fstype=$(blkid --probe -o value -s TYPE --offset $((offset*512)) "$source")
+fstype=$(blkid --probe -o value -s TYPE --offset "$offset" "$source")
+[[ "$fstype" =~ ^[a-zA-Z0-9_+-]+$ ]] || exit 1
 
-offsetopt="offset=$((offset*512))"
+offsetopt="offset=$offset"
 timeopt="time_offset=-420"
 
 case $fstype in

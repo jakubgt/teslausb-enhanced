@@ -69,6 +69,88 @@ class WatchdogTests(unittest.TestCase):
             lun.write_text("/backingfiles/music_disk.bin")
             self.assertFalse(watch.connected(root, root))
 
+    def test_unconfigured_host_and_failed_counter_are_distinct(self):
+        with patch.object(watch, "connected", return_value=False), patch.object(watch, "counter") as read:
+            self.assertEqual(watch.read_sample(), (False, None))
+            read.assert_not_called()
+        with patch.object(watch, "connected", side_effect=OSError("private state")):
+            self.assertEqual(watch.read_sample(), (None, None))
+        with patch.object(watch, "connected", return_value=True), patch.object(
+                watch, "counter", side_effect=KeyError("private data")):
+            self.assertEqual(watch.read_sample(), (True, None))
+
+        monitor = watch.Monitor(watch.ActivityLog())
+        with patch("builtins.print") as output:
+            for index, configured in enumerate((False, False, None, True, True)):
+                monitor.observe(None, index * 10, configured)
+        self.assertEqual([entry.args[0] for entry in output.call_args_list], [
+            "USB writes uptime=0s host=unconfigured writer=inactive",
+            "USB writes uptime=20s host=unknown writer=unavailable",
+            "USB writes uptime=30s host=configured writer=unavailable",
+        ])
+        self.assertTrue(all(entry.kwargs.get("flush") for entry in output.call_args_list))
+
+    def test_meaningful_writes_and_quiet_period_preserve_ram_health(self):
+        monitor = watch.Monitor(watch.ActivityLog())
+        worker = ("private-pid", "private-start")
+        amount = 50000000
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            monitor.observe((*worker, amount), 0)
+            amount += 4096
+            sample = monitor.observe((*worker, amount), 10)
+            self.assertEqual(sample, {"observed": 10, "last_write": 10, "observing": True})
+            self.assertNotIn("writer=active", output.getvalue())
+            for now in (20, 30):
+                amount += watch.ACTIVITY_BYTES
+                monitor.observe((*worker, amount), now)
+            for now in range(40, 160, 10):
+                monitor.observe((*worker, amount), now)
+            monitor.observe((*worker, amount + watch.ACTIVITY_BYTES), 160)
+        lines = output.getvalue().splitlines()
+        self.assertEqual(len(lines), 4)
+        self.assertIn("writer=available", lines[0])
+        self.assertIn("uptime=20s host=configured writer=active first_delta_bytes=1048576", lines[1])
+        self.assertIn("uptime=150s host=configured writer=quiet", lines[2])
+        self.assertIn("uptime=160s host=configured writer=active", lines[3])
+        self.assertNotIn("private", output.getvalue())
+
+    def test_five_minute_totals_exclude_resets_gaps_and_unavailable_samples(self):
+        monitor = watch.Monitor(watch.ActivityLog())
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            monitor.observe(("1", "1", 100), 0)
+            monitor.observe(("1", "1", 200), 10)
+            monitor.observe(("1", "2", 50000000), 20)
+            monitor.observe(("1", "2", 0), 30)
+            monitor.observe(("1", "2", 60000000), 70)
+            monitor.observe(None, 80)
+            monitor.observe(("1", "2", 80000000), 90)
+            monitor.observe(("1", "2", 80000040), 100)
+            for now in range(110, 610, 10):
+                monitor.observe(None, now)
+            for now in range(610, 920, 10):
+                monitor.observe(None, now, False)
+            for now in range(920, 1230, 10):
+                monitor.observe(("2", "2", 100000000), now)
+        self.assertNotIn("writer=active", output.getvalue())
+        summaries = [line for line in output.getvalue().splitlines() if "window=" in line]
+        self.assertEqual(len(summaries), 3)
+        self.assertIn("window=300s observed=20s delta_bytes=140", summaries[0])
+        self.assertIn("window=300s observed=0s delta_bytes=unknown", summaries[1])
+        self.assertIn("writer=quiet window=300s observed=300s delta_bytes=0", summaries[2])
+
+    def test_flapping_is_limited_and_log_errors_do_not_break_observation(self):
+        monitor = watch.Monitor(watch.ActivityLog())
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            for now in range(0, 60, 10):
+                monitor.observe(None, now, now % 20 == 0)
+            self.assertEqual(len(output.getvalue().splitlines()), 2)
+            monitor.observe(None, 60, True)
+            self.assertEqual(len(output.getvalue().splitlines()), 3)
+        with patch("builtins.print", side_effect=BrokenPipeError):
+            monitor.observe(("1", "1", 0), 70)
+            result = monitor.observe(("1", "1", watch.ACTIVITY_BYTES), 80)
+        self.assertEqual(result["last_write"], 80)
+
     def activity(self, observed, last, service=b"active", observing=True):
         data = {"observed": observed, "last_write": last, "observing": observing}
         reader = SimpleNamespace(directory=lambda _: contextlib.nullcontext(5),
@@ -133,6 +215,13 @@ class RecoveryTests(unittest.TestCase):
                 recovery.operator(folder, fd, "discard", "../not-a-recovery-id")
             recovery.operator(folder, fd, "discard", saved.name)
         self.assertFalse(saved.exists())
+
+    def test_startup_timeout_keeps_the_fragment(self):
+        with patch.object(recovery.time, "monotonic", side_effect=[0, 1, 1, 2]):
+            with self.assertRaises(TimeoutError):
+                recovery.preserve(self.camera, self.backing, startup=True)
+        self.assertEqual(self.fragment.read_bytes(), b"sample fragment")
+        self.assertEqual(list(self.store.iterdir()), [])
 
     def test_failed_durability_preserves_input(self):
         with patch.object(os, "fsync", side_effect=[None, OSError("storage failed")]):

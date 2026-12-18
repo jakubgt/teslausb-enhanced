@@ -46,12 +46,28 @@ processing from the intentional disconnect window; it does not guarantee zero
 interruption or eliminate SD-card I/O contention. Startup filesystem repair and
 deliberate archiving may still keep the drive unavailable while they run.
 
+## Checking USB startup
+
+The recorder log reports the local USB export and the host's USB state
+separately. Look for `USB monitor` entries. A configured host has recognized
+the USB gadget. An active writer has added at least 1 MiB in one sampling
+interval within the past two minutes. Five-minute summaries include the
+observed interval and byte count. Missing samples leave gaps. Confirm footage
+by checking timestamps and playing a completed recording.
+
+Startup checks the live filesystem before exporting it. A late USB controller
+gets a short retry window. If the recording reserve is low or unknown, startup
+defers the snapshot and retries after a minute with the usual idle check.
+Retention begins after local USB export. Empty or malformed snapshot mount
+settings are rebuilt from the image on demand. A failed lookup leaves the
+snapshot in place for later inspection.
+
 ## Recovered fragments
 
 Startup can move repair fragments such as `FSCK0001.REC` into the private
 `/backingfiles/maintenance-recovery-auto` folder after saving and verifying
 their contents. Small camera clips remain in place. The store is limited to
-512 files and 2 GiB, with a startup scan budget of 15 seconds and 50,000
+512 files and 2 GiB, with a startup scan budget of two seconds and 50,000
 entries. The recording reserve takes priority. Unprocessed files remain on
 the camera. A fragment may contain incomplete or unplayable footage.
 

@@ -186,7 +186,8 @@ assert_no_success
 
 # Execute the actual startup sequence through its first USB connection. A live
 # check failure must stop before cleanup or any retention/snapshot worker starts.
-startup=$(sed -n '/^fix_errors_in_images || exit /,/^connect_usb_drives_to_host$/p' "$repo_root/run/archiveloop")
+startup=$(sed -n '/^fix_errors_in_images always /,/^connect_usb_drives_to_host$/p' "$repo_root/run/archiveloop")
+export startup_mode=boot
 [ -n "$startup" ]
 reset_logs
 TEST_CHECK_STATUS=69 TEST_REQUIRE_LOCKS=1 expect_status 78 bash -euo pipefail -c "$startup"
@@ -197,6 +198,29 @@ assert_no_success
 # mounted live image must be rejected before attaching/checking any image.
 flock -n "$TEST_SNAPSHOTS_ROOT" true
 flock -n "$TEST_GADGET_RUN_DIR/gadget-operation.lock" true
+
+# Startup services both images and runs maintenance before releasing its
+# locks. It must not disconnect a second time just to clean the camera.
+reset_logs
+TEST_REQUIRE_LOCKS=1 bash -euo pipefail -c 'fix_errors_in_images always boot'
+[ "$(<"$TEST_CALLS")" = $'disable\nattach\ncheck\ndetach\nattach\ncheck\ndetach\nmaintenance-boot' ]
+
+# A late controller can arrive while waiting. No controller must still fail
+# closed, before the first image is attached.
+function sleep {
+  [ "$1" = 1 ] || return 64
+  printf 'wait\n' >> "$TEST_CALLS"
+  if [ "${TEST_LATE_UDC:-0}" = 1 ]; then touch "$TEST_UDC_CLASS/fixture-controller/function"; fi
+}
+export -f sleep
+rm "$TEST_UDC_CLASS/fixture-controller/function"
+reset_logs
+expect_status 78 bash -euo pipefail -c 'fix_errors_in_images always boot'
+[ "$(<"$TEST_CALLS")" = $'disable\nwait\nwait\nwait\nwait\nwait' ]
+reset_logs
+TEST_LATE_UDC=1 bash -euo pipefail -c 'fix_errors_in_images always boot'
+[ "$(<"$TEST_CALLS")" = $'disable\nwait\nattach\ncheck\ndetach\nattach\ncheck\ndetach\nmaintenance-boot' ]
+unset -f sleep
 
 # Normal lock contention is retryable, not a terminal filesystem failure. Keep
 # the connection untouched and propagate 75 through aggregate/disconnect/startup.
