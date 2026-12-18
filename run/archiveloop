@@ -137,10 +137,14 @@ function archive_is_reachable () {
 }
 
 function connect_usb_drives_to_host() {
-  log "Connecting usb to host..."
-  /root/bin/enable_gadget.sh
-  log "Connected usb to host."
-  sleep 5
+  local result=0
+  /root/bin/enable_gadget.sh || result=$?
+  if [ "$result" -ne 0 ]
+  then
+    log "USB drive export failed verification (status $result)"
+    return "$result"
+  fi
+  log "Local USB drive export verified at $(cut -d' ' -f1 /proc/uptime)s uptime"
 }
 
 function wait_for_archive_to_be_reachable () {
@@ -249,7 +253,16 @@ function prepare_camera_snapshot () {
   then
     snapshot_args+=("$snapshot_mode")
   fi
-  /root/bin/guarded_snapshot.sh "${snapshot_args[@]}" || snapshot_status=$?
+  # Give the car the drive first when retention needs to run. Retry with
+  # the normal idle guard, including when the space reading was unavailable.
+  if [[ "$snapshot_mode" = nofsck && "$usb_mode" = --connect-after-copy ]] &&
+     ! archive_inventory check-reserve
+  then
+    log "Startup snapshot deferred because recording reserve is low or unknown"
+    snapshot_status=99
+  else
+    /root/bin/guarded_snapshot.sh "${snapshot_args[@]}" || snapshot_status=$?
+  fi
   case "$snapshot_status" in
     0)
       rm -f -- /run/teslausb/snapshot-deferred || log "Failed to clear snapshot deferral indicator"
@@ -365,14 +378,12 @@ function trim_free_space() {
   local mount_point="$1"
 
   # Make sure the partition is mounted.
-  if found=$(findmnt -n --mountpoint "$mount_point")
+  if findmnt -n --mountpoint "$mount_point" > /dev/null
   then
-    loop=$(echo "$found" | awk '{print $2}')
-    image=$(losetup -l -n --output=BACK-FILE "$loop")
-    log "Trimming free space in $mount_point, which has $(filefrag "$image" | awk '{print $2}') extents"
+    log "Trimming free space in $mount_point"
     if fstrim "$mount_point" >> "$LOG_FILE" 2>&1
     then
-      log "Trim complete, image now has $(filefrag "$image" | awk '{print $2}') extents"
+      log "Trim complete at $mount_point"
     else
       log "Trimming free space in $mount_point failed."
     fi
@@ -391,7 +402,7 @@ function fix_errors_in_images () {
     local gadget_lock_dir=/run/teslausb
     local gadget_lock_file="$gadget_lock_dir/gadget-operation.lock"
     local udc_class=/sys/class/udc
-    local controller_seen=false
+    local controller_seen=false attempt
     SNAPSHOTS_ROOT=/backingfiles/snapshots
     # Use the same lock order as guarded_snapshot: snapshots, then gadget.
     # Never disconnect USB while waiting for another snapshot/cleanup operation.
@@ -464,6 +475,12 @@ function fix_errors_in_images () {
     done
     # usb_gadget/ may not exist before libcomposite loads on a fresh boot.
     # Controller bindings also catch legacy gadgets outside configfs.
+    for attempt in {1..5}
+    do
+      if compgen -G "$udc_class/*/function" > /dev/null; then break; fi
+      log "Waiting for USB controller before filesystem check ($attempt/5)"
+      sleep 1
+    done
     for udc in "$udc_class"/*/function
     do
       if [ -e "$udc" ]
@@ -582,12 +599,14 @@ function run_disconnected_maintenance () {
   if [ "$mode" = music ]
   then
     /root/bin/copy-music.sh || status=1
+  elif [ "$mode" = boot ]
+  then
+    # Don't mount historical snapshots or walk an entire large camera drive
+    # before USB export. The snapshot guard checks the live directory itself.
+    /root/bin/preserve-recovery.py "$CAM_MOUNT" --startup || log "Recovery fragments retained on camera"
   else
     update_encrypted_clip_status
-    if [ "$mode" = boot ]
-    then
-      /root/bin/preserve-recovery.py "$CAM_MOUNT" || log "Recovery fragments retained on camera"
-    elif ! archive_inventory cleanup "$CAM_MOUNT"
+    if ! archive_inventory cleanup "$CAM_MOUNT"
     then
       log "Camera space or archive evidence unavailable; stopping cleanup"
       status=1
@@ -996,7 +1015,7 @@ function doubleblink () {
 
 function snapshotloop {
   echo -n snapshotloop > /proc/self/comm
-  local next_snapshot_delay="${SNAPSHOT_INTERVAL:-3480}"
+  local next_snapshot_delay="${1:-${SNAPSHOT_INTERVAL:-3480}}"
   while true
   do
     sleep "$next_snapshot_delay"
@@ -1130,34 +1149,40 @@ set_sys_param /sys/devices/system/cpu/cpufreq/policy0/scaling_governor CPU_GOVER
 logrotator &
 wifichecker &
 
-fix_errors_in_images || exit "$?"
-if has_cam_disk
-then
-  clean_cam_mount boot
-fi
-
-# Retention and snapshot workers must not start before the live image checks
-# succeed. Exit 78 is terminal until an operator investigates and restarts.
-if has_cam_disk
-then
-  /usr/bin/python3 -I /root/bin/recording-watchdog.py &
-  snapshotloop &
-  freespacemanager &
-fi
+# Keep the verified filesystem check and startup maintenance in one locked
+# window. A second disconnect could otherwise interrupt a new USB connection.
+startup_mode=
+if has_cam_disk; then startup_mode=boot; fi
+fix_errors_in_images always "$startup_mode" || exit "$?"
 
 camera_archive_allowed=true
+first_snapshot_delay=
 if has_cam_disk
 then
+  /usr/bin/python3 -I /root/bin/recording-watchdog.py |
+    while IFS= read -r observation
+    do
+      log "USB monitor: $observation"
+    done &
+
   # don't need another fsck because fix_errors_in_images already did that
   snapshot_status=0
   prepare_camera_snapshot nofsck --connect-after-copy || snapshot_status=$?
   if [ "$snapshot_status" -ne 0 ]
   then
     camera_archive_allowed=false
+    if [ "$snapshot_status" -eq 99 ]; then first_snapshot_delay=60; fi
   fi
 fi
 
 connect_usb_drives_to_host
+
+# Never let retention compete for the storage lock before first USB export.
+if has_cam_disk
+then
+  freespacemanager &
+  snapshotloop "$first_snapshot_delay" &
+fi
 
 if archive_is_reachable
 then

@@ -176,7 +176,7 @@ function snapshot {
   if [ "$resume_gadget" = true ]
   then
     "$resume_gadget_command"
-    log "USB recording restored; finishing immutable snapshot processing"
+    log "Local USB drive export verified at $(cut -d' ' -f1 /proc/uptime)s uptime; indexing snapshot"
   fi
 
   # create loopback and scan the partition table, this will create an additional

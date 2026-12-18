@@ -1,8 +1,9 @@
 #!/bin/dash
 
 backingfiles_root="${BACKINGFILES_ROOT:-/backingfiles}"
-mountoptsforimage="${MOUNTOPTSFORIMAGE:-/root/bin/mountoptsforimage}"
+script_dir=$(dirname -- "$0") || exit 1
 
+[ "$#" -eq 1 ] || exit 1
 case "$1" in
   Music)
     diskimage="$backingfiles_root/music_disk.bin"
@@ -18,37 +19,10 @@ case "$1" in
     ;;
 esac
 
-optfile="${diskimage}.opts"
-
-if [ ! -r "$diskimage" ]
+if [ -L "$backingfiles_root" ] || [ -L "$diskimage" ] ||
+   [ ! -f "$diskimage" ] || [ ! -s "$diskimage" ] || [ ! -r "$diskimage" ]
 then
   exit 1
 fi
 
-if [ ! -f "$optfile" ]
-then
-  if [ -e "$optfile" ] || [ -L "$optfile" ]
-  then
-    rm -f "$optfile" || exit 1
-  fi
-
-  mount_options=$("$mountoptsforimage" "$diskimage") || exit 1
-  set -f
-  # mountoptsforimage emits exactly two whitespace-separated fields.
-  # shellcheck disable=SC2086
-  set -- $mount_options
-  set +f
-  if [ "$#" -ne 2 ] || [ -z "$1" ] || [ -z "$2" ]
-  then
-    exit 1
-  fi
-
-  tmpfile=$(mktemp "${optfile}.tmp.XXXXXX") || exit 1
-  trap 'rm -f "$tmpfile"' 0
-  trap 'exit 1' HUP INT TERM
-  printf '%s\n' "-fstype=$1,rw,$2 :${diskimage}" > "$tmpfile"
-  mv -f "$tmpfile" "$optfile"
-  trap - 0 HUP INT TERM
-fi
-
-cat "$optfile"
+exec "$script_dir/mountoptsforimage" --map rw "$diskimage"

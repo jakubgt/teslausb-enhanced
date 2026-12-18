@@ -6,6 +6,15 @@ upstream TeslaUSB history and MIT license.
 
 ## [Unreleased]
 
+## [2.1.2] - 2026-12-18
+
+- Rebuild incomplete snapshot mount settings from the image so interrupted
+  writes do not permanently block guarded storage rotation.
+- Prioritize USB startup over retention, historical lookups and optional
+  recovery work. Keep the offline filesystem check and live encryption guard.
+- Verify USB drive mappings and controller ownership. Retry late controller
+  detection and log host configuration and write activity across restarts.
+
 ## [2.1.1] - 2026-12-12
 
 - Defer periodic snapshots when writes continue or activity cannot be read.

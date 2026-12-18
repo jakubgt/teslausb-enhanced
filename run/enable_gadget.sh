@@ -53,28 +53,90 @@ fi
 # guarded snapshot's refusal to expose an image that is still mounted locally.
 ensure_live_drives_unmounted
 
-if ! configfs_root=$(findmnt -o TARGET -n configfs)
+if ! configfs_root=$(findmnt -o TARGET -n configfs) || [[ ! -d "$configfs_root" ]]
 then
   echo "error: configfs not found"
   exit 1
 fi
 readonly gadget_root="$configfs_root/usb_gadget/teslausb"
 
-# Verify the local export while the gadget operation lock is still held.
-# Host attachment is a separate, asynchronous state reported by the UI.
-function verify_web_export () {
-  local root="$1" controller_dir="$2" images="$3" udc image lun=0 file
-  udc=$(cat "$root/UDC") || return 69
-  [[ -n "$udc" && "$udc" != */* && "$udc" != . && "$udc" != .. &&
-     -e "$controller_dir/$udc" && -L "$root/configs/c.1/mass_storage.0" ]] || return 69
+# Check before creating the gadget, so missing backing storage at boot
+# doesn't leave a partial configfs tree that prevents a later retry.
+function verify_backing_images () {
+  local images="$1" image
+  [[ -f "$images/cam_disk.bin" ]] || return 69
+  for image in cam_disk.bin music_disk.bin lightshow_disk.bin boombox_disk.bin
+  do
+    [[ ! -L "$images/$image" ]] || return 69
+    [[ -e "$images/$image" ]] || continue
+    [[ -f "$images/$image" && -r "$images/$image" && -s "$images/$image" ]] || return 69
+  done
+}
+
+# Optional drives occupy consecutive LUNs after the camera in the same order
+# as below. Never bind a partial, stale or unexpected mapping.
+function verify_gadget_luns () {
+  local root="$1" images="$2" storage="$1/configs/c.1/mass_storage.0" image lun=0 file
+  local -a luns
+  verify_backing_images "$images" || return 69
+  [[ -L "$storage" && "$storage" -ef "$root/functions/mass_storage.0" ]] || return 69
   for image in cam_disk.bin music_disk.bin lightshow_disk.bin boombox_disk.bin
   do
     [[ -e "$images/$image" ]] || continue
-    file=$(cat "$root/configs/c.1/mass_storage.0/lun.$lun/file") || return 69
+    file=$(cat "$storage/lun.$lun/file") || return 69
     [[ "$file" == "$images/$image" ]] || return 69
     ((++lun))
   done
-  (( lun > 0 )) || return 69
+  luns=("$storage"/lun.*)
+  (( lun > 0 && ${#luns[@]} == lun )) || return 69
+}
+
+# Startup, post-archive recovery and --verify-web all require the same local
+# checks under the gadget lock. Vehicle attachment is asynchronous and optional.
+function ensure_gadget_export () {
+  local root="$1" controller_dir="$2" images="$3" attempt udc controller owner bound
+  for attempt in {1..6}
+  do
+    verify_gadget_luns "$root" "$images" || {
+      echo "error: incomplete or incorrect USB drive mappings" >&2
+      return 69
+    }
+    udc=$(cat "$root/UDC") || return 69
+    if [[ -n "$udc" ]]
+    then
+      # Never disconnect or rewrite an active gadget, even if verification fails.
+      [[ "$udc" =~ ^[[:alnum:]_-][[:alnum:]_.-]*$ ]] || return 69
+      owner=$(cat "$controller_dir/$udc/function") || return 69
+      [[ "$owner" == "${root##*/}" ]] || {
+        echo "error: USB controller is not bound to TeslaUSB" >&2
+        return 69
+      }
+      return 0
+    fi
+
+    # The controller can appear shortly after configfs. Only try a free one.
+    for controller in "$controller_dir"/*
+    do
+      [[ -d "$controller" ]] || continue
+      udc=${controller##*/}
+      [[ "$udc" =~ ^[[:alnum:]_-][[:alnum:]_.-]*$ ]] || continue
+      owner=$(cat "$controller/function") || continue
+      [[ -z "$owner" ]] || continue
+      ensure_live_drives_unmounted || return 69
+      if printf '%s\n' "$udc" > "$root/UDC"
+      then
+        bound=$(cat "$root/UDC") || return 69
+        owner=$(cat "$controller/function") || return 69
+        [[ "$bound" == "$udc" && "$owner" == "${root##*/}" ]] || return 69
+        verify_gadget_luns "$root" "$images" || return 69
+        return 0
+      fi
+      break
+    done
+    if (( attempt < 6 )); then sleep 1; fi
+  done
+  echo "error: no USB controller could be bound within 5 seconds" >&2
+  return 69
 }
 
 # USB supports many languages. 0x409 is US English
@@ -86,14 +148,15 @@ readonly cfg=c
 
 if [ -d "$gadget_root" ]
 then
-  if [[ "${1:-}" == --verify-web ]]
-  then
-    verify_web_export "$gadget_root" /sys/class/udc /backingfiles
-  fi
-  echo "already prepared"
+  ensure_gadget_export "$gadget_root" /sys/class/udc /backingfiles
+  echo "USB gadget verified"
   exit 0
 fi
 
+verify_backing_images /backingfiles || {
+  echo "error: missing or invalid USB backing image" >&2
+  exit 69
+}
 modprobe libcomposite
 
 mkdir -p "$gadget_root/configs/$cfg.1"
@@ -164,9 +227,4 @@ fi
 
 ln -sf "$gadget_root/functions/mass_storage.0" "$gadget_root/configs/$cfg.1"
 
-# activate
-find /sys/class/udc -type l -printf '%P\n' | head -1 > "$gadget_root/UDC"
-if [[ "${1:-}" == --verify-web ]]
-then
-  verify_web_export "$gadget_root" /sys/class/udc /backingfiles
-fi
+ensure_gadget_export "$gadget_root" /sys/class/udc /backingfiles

@@ -17,6 +17,7 @@ STORE = "maintenance-recovery-auto"
 MAX_BYTES = 2 * 1024 ** 3
 MAX_FILES = 512
 MAX_SECONDS = 15
+STARTUP_SECONDS = 2
 MAX_VISITS = 50000
 CHUNK = 1024 ** 2
 NAME = re.compile(r"[0-9a-f]{64}\.(?:rec|mp4)\Z")
@@ -125,8 +126,8 @@ def preserve_one(parent, name, before, folder, vault_fd, deadline):
             Path(temporary.name).unlink(missing_ok=True)
 
 
-def preserve(camera, backing):
-    deadline = time.monotonic() + MAX_SECONDS
+def preserve(camera, backing, *, startup=False):
+    deadline = time.monotonic() + (STARTUP_SECONDS if startup else MAX_SECONDS)
     visited = saved = pending = 0
     camera_device = camera.stat().st_dev
     with vault(backing) as (folder, vault_fd):
@@ -182,6 +183,7 @@ def operator(folder, fd, action, name):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("camera", nargs="?")
+    parser.add_argument("--startup", action="store_true", help="limit recovery work before USB export")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--list", action="store_true")
     group.add_argument("--export", metavar="ID")
@@ -194,11 +196,11 @@ def main():
         if (args.camera != str(CAMERA) or CAMERA.is_symlink() or not os.path.ismount(CAMERA)
                 or args.list or args.export or args.discard or args.confirm_discard):
             parser.error("expected only the mounted camera")
-        saved, pending = preserve(CAMERA, BACKING)
+        saved, pending = preserve(CAMERA, BACKING, startup=args.startup)
         if saved or pending:
             print(f"Recovery copies verified: {saved}. Left unprocessed: {pending}.", file=sys.stderr)
         return 1 if pending else 0
-    if bool(args.discard) != args.confirm_discard or not (args.list or args.export or args.discard):
+    if args.startup or bool(args.discard) != args.confirm_discard or not (args.list or args.export or args.discard):
         parser.error("use --list, --export ID or --discard ID --confirm-discard")
     with vault(BACKING) as (folder, fd):
         operator(folder, fd, "list" if args.list else "export" if args.export else "discard",

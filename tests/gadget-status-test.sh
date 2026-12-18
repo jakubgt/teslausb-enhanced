@@ -8,7 +8,9 @@ trap 'rm -rf -- "$test_dir"' EXIT
 # a USB host, or changes to the running machine's gadget.
 eval "$(sed -n '/^function read_drive_status {$/,/^}$/p' \
   "$repo_root/teslausb-www/html/cgi-bin/status.sh")"
-eval "$(sed -n '/^function verify_web_export () {$/,/^}$/p' \
+eval "$(sed -n '/^function verify_backing_images () {$/,/^}$/p
+  /^function verify_gadget_luns () {$/,/^}$/p
+  /^function ensure_gadget_export () {$/,/^}$/p' \
   "$repo_root/run/enable_gadget.sh")"
 gadget="$test_dir/gadget"
 udc_class="$test_dir/udc"
@@ -72,17 +74,43 @@ check_status yes unknown unknown
 # A successful Connect verifies local drives, not vehicle attachment.
 images="$test_dir/images"
 mkdir -p "$images"
-touch "$images/cam_disk.bin"
+printf 'image' > "$images/cam_disk.bin"
+printf 'gadget\n' > "$udc_class/test-controller/function"
+printf 'not attached\n' > "$udc_class/test-controller/state"
 ln -s "$gadget/functions/mass_storage.0" "$gadget/configs/c.1/mass_storage.0"
 printf '%s\n' "$images/cam_disk.bin" > "$gadget/functions/mass_storage.0/lun.0/file"
-if verify_web_export "$gadget" "$udc_class" "$images"; then exit 1; fi
+reject_export() {
+  local result=0
+  ensure_gadget_export "$gadget" "$udc_class" "$images" 2>/dev/null || result=$?
+  [[ "$result" == 69 ]] || { echo "Expected refusal for $1, got $result" >&2; exit 1; }
+}
+reject_export 'invalid controller name'
 printf '%s\n' test-controller > "$gadget/UDC"
-verify_web_export "$gadget" "$udc_class" "$images"
-touch "$images/music_disk.bin"
-if verify_web_export "$gadget" "$udc_class" "$images" 2>/dev/null; then exit 1; fi
+ensure_gadget_export "$gadget" "$udc_class" "$images"
+printf 'other\n' > "$udc_class/test-controller/function"
+reject_export 'wrong controller owner'
+printf 'gadget\n' > "$udc_class/test-controller/function"
+printf 'image' > "$images/music_disk.bin"
+reject_export 'missing optional drive mapping'
 mkdir "$gadget/functions/mass_storage.0/lun.1"
 printf '%s\n' "$images/music_disk.bin" > "$gadget/functions/mass_storage.0/lun.1/file"
-verify_web_export "$gadget" "$udc_class" "$images"
+ensure_gadget_export "$gadget" "$udc_class" "$images"
+mkdir "$gadget/functions/mass_storage.0/lun.2"
+reject_export 'unexpected LUN'
+rmdir "$gadget/functions/mass_storage.0/lun.2"
+printf '%s\n' "$images/cam_disk.bin" > "$gadget/functions/mass_storage.0/lun.1/file"
+reject_export 'wrong optional drive mapping'
+printf '%s\n' "$images/music_disk.bin" > "$gadget/functions/mass_storage.0/lun.1/file"
 : > "$gadget/functions/mass_storage.0/lun.0/file"
-if verify_web_export "$gadget" "$udc_class" "$images"; then exit 1; fi
+reject_export 'paused camera'
+printf '%s\n' "$images/cam_disk.bin" > "$gadget/functions/mass_storage.0/lun.0/file"
+: > "$images/cam_disk.bin"
+reject_export 'empty camera image'
+rm "$images/cam_disk.bin"
+ln -s "$images/music_disk.bin" "$images/cam_disk.bin"
+reject_export 'symbolic link camera image'
+rm "$images/cam_disk.bin" "$gadget/functions/mass_storage.0/lun.1/file"
+rmdir "$gadget/functions/mass_storage.0/lun.1"
+printf '%s\n' "$images/music_disk.bin" > "$gadget/functions/mass_storage.0/lun.0/file"
+reject_export 'missing camera with music mapped first'
 printf 'gadget status tests passed\n'
