@@ -30,10 +30,10 @@ These are recorded frames, not a live camera feed. The screenshot preserves the
 original capture; version 2.0 uses original quality without the older quality
 selector shown here.*
 
-Version **2.1.1** defers periodic snapshots when USB writes continue and
-shows recent write activity on the dashboard. It also protects restored clips,
-verifies archive contents before cleanup and adds stronger
-[upgrade safeguards](doc/TransactionalUpgrades.md).
+Version **2.1.2** checks USB drive mappings at startup and rebuilds damaged
+snapshot mount settings. The [recorder log](doc/RuntimeMaintenance.md#checking-usb-startup)
+shows when the Pi offered the drive, when the car recognized it and when
+USB writes began.
 See the [changelog](CHANGELOG.md) for details.
 
 ## Current release
@@ -41,16 +41,16 @@ See the [changelog](CHANGELOG.md) for details.
 | Item | Status |
 | --- | --- |
 | Source version | **2.1.2** |
-| Image release | [**v2.1.1 — official release**](https://github.com/jakubgt/teslausb-enhanced/releases/tag/v2.1.1) |
+| Image release | [**v2.1.2 — official release**](https://github.com/jakubgt/teslausb-enhanced/releases/tag/v2.1.2) |
 | Primary hardware | Raspberry Pi Zero 2 W |
 | Operating system | 64-bit Raspberry Pi OS Lite, Debian Trixie, arm64 |
-| Image download | [`teslausb-enhanced-v2.1.1-pi-zero-2w-arm64-trixie.img.xz`](https://github.com/jakubgt/teslausb-enhanced/releases/download/v2.1.1/teslausb-enhanced-v2.1.1-pi-zero-2w-arm64-trixie.img.xz) |
+| Image download | [`teslausb-enhanced-v2.1.2-pi-zero-2w-arm64-trixie.img.xz`](https://github.com/jakubgt/teslausb-enhanced/releases/download/v2.1.2/teslausb-enhanced-v2.1.2-pi-zero-2w-arm64-trixie.img.xz) |
 | Image integrity | Use the matching `.img.xz.sha256`, `.image-metadata.json`, and `.packages.tsv` assets from the same release |
-| Image SHA-256 | [Matching v2.1.1 checksum file](https://github.com/jakubgt/teslausb-enhanced/releases/download/v2.1.1/teslausb-enhanced-v2.1.1-pi-zero-2w-arm64-trixie.img.xz.sha256) |
-| Image source | [`6dd3d9a`](https://github.com/jakubgt/teslausb-enhanced/commit/6dd3d9a30ce256ad2f91ac286407fc59388ece8a) |
+| Image SHA-256 | [Matching v2.1.2 checksum file](https://github.com/jakubgt/teslausb-enhanced/releases/download/v2.1.2/teslausb-enhanced-v2.1.2-pi-zero-2w-arm64-trixie.img.xz.sha256) |
+| Image source | [`768bac1`](https://github.com/jakubgt/teslausb-enhanced/commit/768bac199434b70675c5efd74381e62066af4e55) |
 
-The v2.1.1 image and matching verification assets are publicly downloadable
-from the [official release](https://github.com/jakubgt/teslausb-enhanced/releases/tag/v2.1.1).
+The v2.1.2 image and matching verification assets are publicly downloadable
+from the [official release](https://github.com/jakubgt/teslausb-enhanced/releases/tag/v2.1.2).
 The published image retains its original build, source commit, and checksums.
 Future image builds are created as drafts for review before publication.
 
@@ -59,6 +59,12 @@ Pi Imager cannot authenticate to a private release URL itself.
 
 <details>
 <summary>Earlier images and retained build identifiers</summary>
+
+The [v2.1.1 image](https://github.com/jakubgt/teslausb-enhanced/releases/tag/v2.1.1)
+remains available from commit
+[`6dd3d9a`](https://github.com/jakubgt/teslausb-enhanced/commit/6dd3d9a30ce256ad2f91ac286407fc59388ece8a)
+with compressed-image SHA-256
+`b4cf7d4df52e9dc59937e27880fa885a71f3b1c8797e3db4c25d3022843e8886`.
 
 The [v2.1.0 image](https://github.com/jakubgt/teslausb-enhanced/releases/tag/v2.1.0)
 remains available from commit
@@ -159,15 +165,15 @@ success. Do not reformat a populated card to resolve a checker-memory error.
 
 ### Flash and configure
 
-1. Download the [v2.1.1 image](https://github.com/jakubgt/teslausb-enhanced/releases/download/v2.1.1/teslausb-enhanced-v2.1.1-pi-zero-2w-arm64-trixie.img.xz)
-   and its [matching checksum](https://github.com/jakubgt/teslausb-enhanced/releases/download/v2.1.1/teslausb-enhanced-v2.1.1-pi-zero-2w-arm64-trixie.img.xz.sha256)
-   from the [official release](https://github.com/jakubgt/teslausb-enhanced/releases/tag/v2.1.1).
+1. Download the [v2.1.2 image](https://github.com/jakubgt/teslausb-enhanced/releases/download/v2.1.2/teslausb-enhanced-v2.1.2-pi-zero-2w-arm64-trixie.img.xz)
+   and its [matching checksum](https://github.com/jakubgt/teslausb-enhanced/releases/download/v2.1.2/teslausb-enhanced-v2.1.2-pi-zero-2w-arm64-trixie.img.xz.sha256)
+   from the [official release](https://github.com/jakubgt/teslausb-enhanced/releases/tag/v2.1.2).
 2. Verify the image digest before flashing. It must exactly match the digest in
-   that image's `.img.xz.sha256` file. For the version 2.1.1 image, use Windows
+   that image's `.img.xz.sha256` file. For the version 2.1.2 image, use Windows
    PowerShell:
 
    ```powershell
-   Get-FileHash .\teslausb-enhanced-v2.1.1-pi-zero-2w-arm64-trixie.img.xz -Algorithm SHA256
+   Get-FileHash .\teslausb-enhanced-v2.1.2-pi-zero-2w-arm64-trixie.img.xz -Algorithm SHA256
    ```
 
    When testing another release, use its exact downloaded filename and checksum.
@@ -286,7 +292,7 @@ and fetch upstream code. Avoid the generic upgrade command on those systems.
 
 **If your installer supports verified Enhanced archives**, follow the
 [managed upgrade guide](doc/TransactionalUpgrades.md). The
-[release notes](https://github.com/jakubgt/teslausb-enhanced/releases/tag/v2.1.1)
+[release notes](https://github.com/jakubgt/teslausb-enhanced/releases/tag/v2.1.2)
 link to the pinned source archive and give its SHA-256 separately from the
 image checksum.
 
